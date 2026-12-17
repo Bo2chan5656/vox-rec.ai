@@ -1,0 +1,43 @@
+/* Summary template list and editor. Tokens come from style.css. */
+.tpl-list { display: block; }
+.tpl { display: grid; gap: 4px; }
+.tpl-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.tpl-title { margin: 0; overflow-wrap: anywhere; }
+.tpl-name, .tpl-desc { margin: 0; overflow-wrap: anywhere; }
+.tpl-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.tpl-path { overflow-wrap: anywhere; word-break: break-all; }
+.badge.tpl-default { background: var(--accent); color: var(--accent-fg); }
+.badge.kind-builtin { background: var(--line); color: var(--fg); }
+.badge.kind-user { background: color-mix(in srgb, var(--ok) 18%, var(--card)); color: var(--ok); }
+.badge.kind-override { background: color-mix(in srgb, var(--warn) 18%, var(--card)); color: var(--warn); }
+
+#tpl-form input[type="text"] { width: 100%; }
+#tpl-form input[readonly] { color: var(--muted); }
+.tpl-save-row { display: flex; align-items: center; gap: 10px; }
+.tpl-error { margin: 8px 0 0; color: var(--danger); overflow-wrap: anywhere; }
+.tpl-error[hidden], .tpl-warnings[hidden] { display: none; }
+.ph-legend { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 0 0 8px; }
+.ph-legend dt, .ph-legend dd { margin: 0; }
+.ph-legend dd { color: var(--muted); font-size: .88rem; overflow-wrap: anywhere; }
+.tpl-warnings {
+  margin: 8px 0 0; padding: 8px 12px 8px 28px; border-radius: 8px; color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 12%, var(--card)); overflow-wrap: anywhere;
+}
+.tpl-ta {
+  width: 100%; min-height: 9em; resize: vertical; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--bg); color: var(--fg); font: .85rem/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, "Hiragino Sans", monospace;
+  tab-size: 2; overflow-y: hidden;
+}
+.tpl-count { margin: 4px 0 0; text-align: right; }
+.tpl-count.over { color: var(--danger); font-weight: 700; }
+.tpl-builtin h3 { margin: .8em 0 .2em; font-size: .9rem; }
+.tpl-builtin pre {
+  margin: 0; padding: 8px 10px; max-height: 18em; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+  background: var(--bg); border-radius: 8px; font-size: .82rem;
+}
+details > summary { cursor: pointer; }
+
+@media (max-width: 640px) {
+  .ph-legend { grid-template-columns: 1fr; gap: 0; }
+  .ph-legend dd { margin-bottom: 6px; }
+}

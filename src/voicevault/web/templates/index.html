@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% set nav = "sessions" %}
+{% block title %}録音一覧 - VoiceVault{% endblock %}
+{% block content %}
+<section class="card">
+  <h2>音声ファイルを取り込む</h2>
+  <form id="upload-form" class="upload" autocomplete="off">
+    <label id="dropzone" class="dropzone" for="file-input">
+      <strong>ここに音声ファイルをドロップ</strong>
+      <span>または クリックして選択（wav・m4a・mp3 など。複数可）</span>
+    </label>
+    <input id="file-input" type="file" name="files" multiple accept="audio/*,video/mp4,.wav,.m4a,.mp3,.flac,.ogg,.opus,.aac,.mp4" hidden>
+    <div id="pending" class="pending" hidden>
+      <p id="pending-summary" class="small" role="status"></p>
+      <ul id="pending-list" class="pending-list small"></ul>
+      <label id="upload-join-row" class="join-row" hidden>
+        <input type="checkbox" id="upload-join" name="join" value="1" checked> 1つの録音としてまとめる
+      </label>
+      <p id="upload-join-hint" class="small muted" hidden>30分ごとに分かれた録音など、続けて録ったファイルを録音時刻の順につなげて1つとして処理します。</p>
+    </div>
+    <div class="row">
+      <input type="text" id="upload-title" name="title" maxlength="200" placeholder="タイトル（任意）" aria-label="タイトル（任意）">
+      <label>要約テンプレート
+        <select id="upload-template" name="template">
+          {% for t in templates | default([]) %}<option value="{{ t.name }}"{% if t.name == (default_template | default('')) %} selected{% endif %}>{{ t.title }}</option>{% endfor %}
+        </select>
+      </label>
+      <label>処理場所
+        <select id="upload-location" name="location">
+          {% for o in location_options | default([{'value': 'default', 'label': '既定（設定に従う）'}]) %}<option value="{{ o.value }}"{% if o.value == (default_location | default('default')) %} selected{% endif %}>{{ o.label }}</option>{% endfor %}
+        </select>
+      </label>
+    </div>
+    <p class="muted small">Colab（音声を含む）は録音の音声も Google Colab に送ります。Colab（要約のみ）は文字起こしのテキストだけを送ります。処理はこの選択で始まります。</p>
+    <div class="row">
+      <button type="submit" id="upload-start" class="btn btn-primary" disabled>取り込んで処理を開始</button>
+      <button type="button" id="upload-cancel" class="btn" disabled>取り消し</button>
+    </div>
+    <progress id="upload-progress" max="100" value="0" hidden></progress>
+    <p id="upload-msg" class="muted" role="status"></p>
+  </form>
+</section>
+
+<section class="card" id="session-list-card">
+  <h2>録音一覧</h2>
+  <div id="session-list">
+  {% if sessions %}
+  <table class="sessions">
+    <thead>
+      <tr><th>日時</th><th>長さ</th><th>状態</th><th>タイトル</th><th>入力</th><th>外部送信</th></tr>
+    </thead>
+    <tbody>
+    {% for s in sessions %}
+      <tr data-status="{{ s.status }}">
+        <td data-label="日時">{{ s.started_at | datetime }}</td>
+        <td data-label="長さ">{{ s.duration_ms | duration }}</td>
+        <td data-label="状態"><span class="badge st-{{ s.status }}">{{ s.status_label }}</span></td>
+        <td data-label="タイトル" class="col-title"><a href="/sessions/{{ s.id }}">{{ s.title_display }}</a></td>
+        <td data-label="入力">{{ s.input_label }}</td>
+        <td data-label="外部送信"><span class="badge ext-{{ s.external_scope }}">{{ s.external_label }}</span></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% if sessions | length >= limit %}<p class="muted">新しい順に {{ limit }} 件まで表示しています。</p>{% endif %}
+  {% else %}
+  <p class="muted empty">まだ録音がありません。録音を開始するか、音声ファイルを取り込んでください。</p>
+  {% endif %}
+  </div>
+</section>
+{% endblock %}
+{% block scripts %}<script src="{{ asset('index.js') }}" defer></script>{% endblock %}

@@ -1,0 +1,149 @@
+{% extends "base.html" %}
+{% set nav = "colab" %}
+{% block title %}Colab の使用量 - VoiceVault{% endblock %}
+{% block head %}<link rel="stylesheet" href="{{ asset('colab.css') }}">{% endblock %}
+{% block content %}
+{% set s = summary %}
+{% set bal = s.balance %}
+<div id="colab-usage" data-days="{{ s.days }}">
+
+<section class="card">
+  <div class="row between">
+    <h1>Colab の使用量</h1>
+    <button type="button" id="refresh-btn" class="btn">更新</button>
+  </div>
+  <p id="cu-msg" class="cu-msg" role="status" hidden></p>
+  <div class="cu-tiles" id="cu-tiles">
+    <div class="cu-tile">
+      <div class="cu-label">残高</div>
+      <div class="cu-value"><span id="t-balance">{% if bal and bal.balance is not none %}{{ "{:,.2f}".format(bal.balance) }}{% else %}—{% endif %}</span><span class="cu-unit">CU</span></div>
+      <div class="cu-sub muted small" id="t-balance-at">{% if bal %}{{ bal.at | datetime }} 時点の記録{% else %}まだ取得していません{% endif %}</div>
+    </div>
+    <div class="cu-tile">
+      <div class="cu-label">今月の推定使用量</div>
+      <div class="cu-value"><span id="t-month">{{ s.month.cu_label }}</span><span class="cu-unit">CU</span></div>
+      <div class="cu-sub muted small" id="t-month-sub">{% if s.month.yen_label %}{{ s.month.yen_label }}・{% endif %}VM {{ s.month.vms }} 台・{{ s.month.duration_label }}</div>
+    </div>
+    <div class="cu-tile">
+      <div class="cu-label">過去 {{ s.days }} 日</div>
+      <div class="cu-value"><span id="t-period">{{ s.period.cu_label }}</span><span class="cu-unit">CU</span></div>
+      <div class="cu-sub muted small" id="t-period-sub">{% if s.period.yen_label %}{{ s.period.yen_label }}・{% endif %}VM {{ s.period.vms }} 台・{{ s.period.duration_label }}</div>
+    </div>
+    <div class="cu-tile">
+      <div class="cu-label">使用中の VM</div>
+      <div class="cu-value"><span id="t-running">{{ s.running.count }}</span><span class="cu-unit">台</span></div>
+      <div class="cu-sub muted small" id="t-running-sub">{% if bal and bal.active is not none %}Colab 側の割り当て {{ bal.active }} 件・消費 {{ "%.2f" | format(bal.rate or 0) }} CU/時{% else %}VoiceVault の記録による台数{% endif %}</div>
+    </div>
+    <div class="cu-tile">
+      <div class="cu-label">残りの目安</div>
+      <ul class="cu-remaining" id="t-remaining">
+        {% for r in s.remaining %}<li><span class="cu-gpu">{{ r.gpu }}</span> {{ r.label }} <span class="muted small">（{{ r.rate_kind }} {{ r.rate_label }}）</span></li>
+        {% else %}<li class="muted small">残高がわかると表示します</li>{% endfor %}
+      </ul>
+    </div>
+  </div>
+</section>
+
+{% if s.empty %}
+<section class="card">
+  <p class="empty muted" id="cu-empty">まだ記録がありません。Colab で処理すると、借りた VM ごとの時間と使用量がここに表示されます。</p>
+</section>
+{% else %}
+<section class="card" id="cu-chart-card">
+  <h2>日ごとの推定使用量（過去 {{ s.days }} 日・GPU 別）</h2>
+  {% if chart.legend | length > 1 %}
+  <ul class="cu-legend" aria-label="凡例">
+    {% for l in chart.legend %}<li><span class="cu-key {{ l.cls }}" aria-hidden="true"></span>{{ l.name }}</li>{% endfor %}
+  </ul>
+  {% elif chart.legend %}
+  <p class="muted small cu-legend-one">すべて {{ chart.legend[0].name }}</p>
+  {% endif %}
+  <div class="cu-chart-wrap">
+    <svg id="cu-chart" class="cu-chart" viewBox="0 0 {{ chart.w }} {{ chart.h }}" role="group" aria-label="日ごとの推定使用量（CU）。各日の値は下の表でも確認できます。">
+      {% for t in chart.ticks %}
+      <line class="cu-grid{% if loop.first %} cu-base{% endif %}" x1="{{ chart.pad_l }}" x2="{{ chart.pad_l + chart.plot_w }}" y1="{{ '%.2f' | format(t.y) }}" y2="{{ '%.2f' | format(t.y) }}"></line>
+      <text class="cu-tick" x="{{ chart.pad_l - 6 }}" y="{{ '%.2f' | format(t.y + 4) }}" text-anchor="end">{{ t.label }}</text>
+      {% endfor %}
+      <text class="cu-tick" x="{{ chart.pad_l - 6 }}" y="{{ chart.pad_t - 14 }}" text-anchor="end">CU</text>
+      {% for d in chart.days %}
+      <g class="cu-day" data-i="{{ d.i }}">
+        <rect class="cu-band" x="{{ '%.2f' | format(d.x0) }}" y="{{ chart.pad_t }}" width="{{ '%.2f' | format(d.band) }}" height="{{ chart.plot_h }}"></rect>
+        {% for seg in d.segs %}<path class="cu-seg {{ seg.cls }}" d="{{ seg.path }}"></path>{% endfor %}
+        {% if d.show_x %}<text class="cu-tick" x="{{ '%.2f' | format(d.cx) }}" y="{{ chart.h - 8 }}" text-anchor="middle">{{ s.daily[d.i].label }}</text>{% endif %}
+        <rect class="cu-hit" x="{{ '%.2f' | format(d.x0) }}" y="{{ chart.pad_t }}" width="{{ '%.2f' | format(d.band) }}" height="{{ chart.plot_h }}" tabindex="0" role="img" aria-label="{{ d.label }}"></rect>
+      </g>
+      {% endfor %}
+    </svg>
+    <div id="cu-tip" class="cu-tip" role="status" hidden></div>
+  </div>
+  <details class="cu-table-view">
+    <summary>表で見る</summary>
+    <table class="sessions cu-table">
+      <thead><tr><th>日付</th><th class="num">推定 CU</th>{% for name in s.series %}<th class="num">{{ name }}</th>{% endfor %}</tr></thead>
+      <tbody>
+      {% for d in s.daily | reverse %}
+        <tr><td data-label="日付">{{ d.date }}</td><td class="num" data-label="推定 CU">{{ "%.2f" | format(d.total) }}</td>{% for name in s.series %}<td class="num" data-label="{{ name }}">{{ "%.2f" | format(d.by_gpu.get(name, 0)) }}</td>{% endfor %}</tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </details>
+</section>
+
+<section class="card">
+  <h2>VM の履歴（過去 {{ s.days }} 日）</h2>
+  {% if s.vms %}
+  <table class="sessions cu-table">
+    <thead><tr><th>開始日時</th><th>GPU</th><th class="num">時間</th><th class="num">推定 CU</th><th class="num">残高の差（参考）</th><th>処理した録音</th><th>状態</th></tr></thead>
+    <tbody>
+    {% for v in s.vms %}
+      <tr>
+        <td data-label="開始日時">{{ v.opened_at | datetime }}</td>
+        <td data-label="GPU">{{ v.gpu_label }}</td>
+        <td class="num" data-label="時間">{{ v.duration_label }}</td>
+        <td class="num" data-label="推定 CU">{{ v.cu_label }}<span class="muted small cu-rate">{{ v.rate_label }}・{{ v.rate_kind }}</span></td>
+        <td class="num" data-label="残高の差">{{ v.measured_cu_label }}</td>
+        <td data-label="録音"><div class="cu-recs">
+          {% for r in v.sessions %}<span class="cu-rec">{% if r.exists %}<a href="/sessions/{{ r.session_id }}">{{ r.title }}</a>{% else %}<span class="muted">削除された録音</span>{% endif %}</span>{% else %}<span class="muted">—</span>{% endfor %}
+        </div></td>
+        <td data-label="状態"><span class="badge cu-st-{{ v.status }}">{{ v.status_label }}</span></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">過去 {{ s.days }} 日に借りた VM はありません。</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>録音ごとの使用量（過去 {{ s.days }} 日）</h2>
+  {% if s.sessions %}
+  <table class="sessions cu-table">
+    <thead><tr><th>録音</th><th>GPU</th><th class="num">処理時間</th><th class="num">推定 CU</th></tr></thead>
+    <tbody>
+    {% for r in s.sessions %}
+      <tr>
+        <td class="col-title" data-label="録音">{% if r.exists %}<a href="/sessions/{{ r.session_id }}">{{ r.title }}</a>{% else %}<span class="muted">削除された録音</span>{% endif %}</td>
+        <td data-label="GPU">{{ r.gpu_label }}</td>
+        <td class="num" data-label="処理時間">{{ r.duration_label }}</td>
+        <td class="num" data-label="推定 CU">{{ r.cu_label }}{% if r.yen_label %} <span class="muted small">{{ r.yen_label }}</span>{% endif %}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">過去 {{ s.days }} 日に Colab で処理した録音はありません。</p>
+  {% endif %}
+</section>
+{% endif %}
+
+<p class="muted small cu-note">
+  推定 CU は「VM を借りていた時間 × 消費レート」で計算した目安です。レートは VM を借りた直後に Colab から取得した値（実測）を使い、取得できなかったときは設定の colab.cu_rates の値（目安）を使います。
+  録音ごとの使用量は、VM の使用量をその録音の処理にかかった時間の割合で分けたものです（VM の起動・準備の時間も含みます）。
+  「残高の差」は VM を借りたときと返したときの残高の差で、Colab 側の反映が遅れることがあるため参考値です。
+  {% if s.yen_per_cu is none %}円の目安を表示するには、設定の colab.yen_per_cu に 1 CU あたりの円を書いてください。{% endif %}
+</p>
+</div>
+<script type="application/json" id="cu-data">{{ s | tojson }}</script>
+{% endblock %}
+{% block scripts %}<script src="{{ asset('colab.js') }}" defer></script>{% endblock %}

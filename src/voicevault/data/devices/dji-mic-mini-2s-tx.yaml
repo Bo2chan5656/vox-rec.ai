@@ -1,0 +1,40 @@
+# DJI Mic Mini 2S（トランスミッター）のデバイスプロファイル（requirements §13.3）。
+#
+# 注意: storage の値は Phase 0 #1（実機のTXをMacに直接つないで確認）が終わるまで「未確認」です。
+# 下の値は、要件書にある推定（低確度）を許容的に書いたものです。
+#   確認すること: `ls /Volumes`（ボリューム名）、`ls -laR`（フォルダ構成・ファイル名）、
+#                 `ffprobe -show_format -show_streams`（WAV形式）、bext チャンクの有無
+# 実機と違っていたら、~/.config/voicevault/devices/ に同じ id のファイルを置くと、書いた項目だけ上書きできます。
+id: dji-mic-mini-2s-tx
+name: DJI Mic Mini 2S（トランスミッター）
+storage:                      # TXをUSB接続したときのストレージ（すべて未確認）
+  # ボリューム名（大文字小文字を区別しない部分一致）。未確認のため何でも許す。
+  # 誤取り込みを防ぐのは、下の filename_regex（TX/DJI/MIC で始まるファイル名だけを対象にする）。
+  volume_name_regex: ".*"                                  # UNVERIFIED
+  # ボリューム内の探索パターン（`**` は0個以上のフォルダ）。探索の深さは max_depth まで。
+  glob: "**/*.wav"                                         # UNVERIFIED
+  max_depth: 4                                             # UNVERIFIED
+  # ファイル名の規則。date(YYYYMMDD) と time(HHMMSS) は必須。variant（orig など）は任意。
+  # 推定: TX01_MIC003_YYYYMMDD_HHMMSS_orig.wav
+  filename_regex: '^(?P<prefix>(?:TX|DJI|MIC)[A-Za-z0-9_-]*?[_-])(?P<date>\d{8})[_-]?(?P<time>\d{6})(?:[_-](?P<variant>[A-Za-z]+))?\.wav$'   # UNVERIFIED
+  # variant がこれらのどれかなら「元音声」、それ以外（接尾辞なしを含む）は「処理済み（NC など）」とみなす
+  orig_variants: ["orig"]                                  # UNVERIFIED
+  timestamp:
+    source: filename          # filename | bext。どちらも失敗したら bext → filename → ffprobe → ファイルの更新時刻の順に試す
+    # regex を省略すると filename_regex の date / time を使う
+  prefer_variant: orig        # orig | edited | both（設定 input.import.prefer_variant が優先される）
+audio_input:                  # ライブ録音・自動録音で使う入力デバイス
+  receiver:
+    name_regex: "^Wireless Mic Rx$"       # 確認済み
+    usb_id: "2ca3:4011"                   # 確認済み
+    format: { sample_rate: 48000, channels: 2, sample_type: float32 }  # 確認済み
+    auto_record_trigger: digital_zero     # 確認済み
+  bluetooth:
+    name_regex: "(?i)DJI.*(Mic|TX)"       # UNVERIFIED（Phase 0 で確認）
+    auto_record_trigger: device_presence
+merge:
+  max_gap_seconds: 2          # 設定 input.import.merge_max_gap_seconds が優先される
+usb_control:                  # 実験的機能（手元のレシーバーで使えるかは不明）
+  vendor_id: 0x2ca3
+  product_id: 0x4011
+  interface: 6

@@ -1,0 +1,288 @@
+"""Import arbitrary audio files (CLI ``import`` / UI drag & drop) (owner: B; design §9, IN-07).
+
+Library function: only enqueues jobs; the caller starts the runner.
+"""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from voicevault.audio import AudioProbeError, ToolNotFoundError, probe, sha256_file
+from voicevault.ingest.merge import Prepared, join_order, write_session
+from voicevault.ingest.profiles import generic_profile
+from voicevault.ingest.timestamps import resolve_start
+from voicevault.models import InputType
+
+if TYPE_CHECKING:
+    from voicevault.audio import AudioInfo
+    from voicevault.config import Config
+    from voicevault.db import Repository
+    from voicevault.paths import Paths
+
+log = logging.getLogger("voicevault.ingest.upload")
+
+JOIN_ABORTED = "まとめて取り込むため、ほかのファイルも取り込んでいません。"
+NOTICE_FILENAME_ORDER = "録音時刻がわからないファイルがあるため、ファイル名の順につなげました。"
+
+Probed = tuple[Path, str, "AudioInfo"]  # (path, sha256, info)
+
+
+def _probe_all(files: list[Path]) -> tuple[list[Probed], list[str]]:
+    """Probe and hash every file; unreadable files become Japanese per-file messages."""
+    probed: list[Probed] = []
+    problems: list[str] = []
+    for f in files:
+        f = Path(f).expanduser()
+        try:
+            if not f.is_file():
+                raise OSError("ファイルが見つかりません")
+            info = probe(f)
+            sha = sha256_file(f)
+        except (OSError, AudioProbeError, ToolNotFoundError) as e:
+            problems.append(f"{f.name}: 音声として読み込めません（{e}）")
+            continue
+        probed.append((f, sha, info))
+    return probed, problems
+
+
+def _remove_original(path: Path, errors: list[str] | None) -> None:
+    try:
+        path.unlink()
+    except OSError as e:
+        log.warning("could not remove %s after move: %s", path, e)
+        if errors is not None:
+            errors.append(f"{path.name}: 元のファイルを削除できません（{e}）")
+
+
+def import_files(
+    cfg: Config,
+    repo: Repository,
+    paths: Paths,
+    files: list[Path],
+    *,
+    title: str | None = None,
+    move: bool = False,
+    errors: list[str] | None = None,
+    template: str | None = None,
+    locations: dict[str, str] | None = None,
+    join: bool = False,
+    notices: list[str] | None = None,
+) -> list[str]:
+    """Import ``files`` (anything ffprobe can read as audio: wav, flac, m4a, mp3, aac, ogg, opus, webm,
+    mp4) and return the created session IDs.
+
+    Default (``join=False``):
+
+    - One ``upload`` session per file, copied (or moved when ``move=True``) into the session's
+      ``source/`` with its extension kept. A move deletes the original only after the copy was verified.
+    - Duplicates (same SHA-256 as an already imported source, or repeated in ``files``) are skipped
+      and NOT returned, so ``len(result) < len(files)`` can mean "already imported".
+    - Unreadable files: if ``errors`` is a list, a Japanese message per file is appended and the file is
+      skipped; if ``errors`` is None, ``ValueError`` is raised before anything is imported.
+
+    ``join=True`` (e.g. a recording the DJI Mic split into 30-minute files): all files become ONE session.
+
+    - Any unreadable file aborts the whole import with ``ValueError`` (also when ``errors`` is a list),
+      so a missing part never silently becomes a hole.
+    - Files repeated in ``files`` are used once. If fewer than two different files remain, the default
+      path is used instead.
+    - Files that are already imported are included (the new session gets its own copy); a notice names
+      the existing sessions. If the files are exactly the sources of one existing session, nothing is
+      imported and ``[]`` is returned.
+    - Order: by recording time when every start time is reliable (real gaps stay as silence;
+      overlaps or gaps over 3 h raise :class:`~voicevault.ingest.merge.JoinError`, a ``ValueError``);
+      otherwise by file name, back to back.
+    - Japanese notes for the user (duplicates, already imported, file-name order) are appended to
+      ``notices`` if given.
+
+    Common: start time bext -> file name -> ffprobe ``creation_time`` -> mtime minus duration.
+    ``title``, ``template`` (default: ``cfg.summary.default_template``) and ``locations`` (per-session
+    処理場所; empty = use the config) apply to every created session.
+    """
+    if join and len(files) >= 2:
+        probed, problems = _probe_all(files)
+        if problems:
+            raise ValueError("\n".join([*problems, JOIN_ABORTED]))
+        unique: list[Probed] = []
+        dup_notices: list[str] = []
+        seen: set[str] = set()
+        for f, sha, info in probed:
+            if sha in seen:
+                dup_notices.append(f"「{f.name}」は同じ内容のファイルが重ねて選ばれていたため、1つだけ使いました。")
+                continue
+            seen.add(sha)
+            unique.append((f, sha, info))
+        if len(unique) >= 2:
+            if notices is not None:
+                notices.extend(dup_notices)
+            return _import_joined(
+                cfg,
+                repo,
+                paths,
+                unique,
+                title=title,
+                move=move,
+                errors=errors,
+                template=template,
+                locations=locations,
+                notices=notices,
+            )
+        return _import_each(
+            cfg, repo, paths, probed, [], title=title, move=move, errors=errors, template=template, locations=locations
+        )
+    probed, problems = _probe_all(files)
+    return _import_each(
+        cfg,
+        repo,
+        paths,
+        probed,
+        problems,
+        title=title,
+        move=move,
+        errors=errors,
+        template=template,
+        locations=locations,
+    )
+
+
+def _import_each(
+    cfg: Config,
+    repo: Repository,
+    paths: Paths,
+    probed: list[Probed],
+    problems: list[str],
+    *,
+    title: str | None,
+    move: bool,
+    errors: list[str] | None,
+    template: str | None,
+    locations: dict[str, str] | None,
+) -> list[str]:
+    """One session per file, skipping duplicates (see :func:`import_files`)."""
+    profile = generic_profile()
+    seen: set[str] = set()
+    prepared: list[Prepared] = []
+    for f, sha, info in probed:
+        if sha in seen or repo.find_source_by_sha256(sha) is not None:
+            log.info("skipping duplicate %s", f.name)
+            continue
+        seen.add(sha)
+        start, source = resolve_start(f, profile, info)
+        prepared.append(Prepared(path=f, sha256=sha, start=start, info=info, start_source=source))
+
+    if problems and errors is None:
+        raise ValueError("\n".join(problems))
+    if errors is not None:
+        errors.extend(problems)
+
+    created: list[str] = []
+    for item in prepared:
+        try:
+            sid = write_session(
+                cfg,
+                repo,
+                paths,
+                [item],
+                input_type=InputType.upload,
+                input_device=None,
+                title=title,
+                template=template,
+                locations=locations,
+                meta={"original_name": item.path.name, "start_source": item.start_source},
+            )
+        except Exception as e:  # noqa: BLE001 - keep importing the remaining files
+            log.exception("import of %s failed", item.path)
+            if errors is None:
+                raise
+            errors.append(f"{item.path.name}: {e}")
+            continue
+        created.append(sid)
+        if move:  # the copy was verified by write_session
+            _remove_original(item.path, errors)
+    return created
+
+
+def _sessions_with_sha(repo: Repository, sha: str) -> list[str]:
+    rows = repo.conn.execute(
+        "SELECT session_id FROM source_files WHERE sha256 = ? GROUP BY session_id ORDER BY MIN(id)", (sha,)
+    ).fetchall()
+    return [r[0] for r in rows]
+
+
+def _import_joined(
+    cfg: Config,
+    repo: Repository,
+    paths: Paths,
+    unique: list[Probed],
+    *,
+    title: str | None,
+    move: bool,
+    errors: list[str] | None,
+    template: str | None,
+    locations: dict[str, str] | None,
+    notices: list[str] | None,
+) -> list[str]:
+    """All (distinct, readable) files of ``unique`` into one session (see :func:`import_files`)."""
+    batch = {sha for _, sha, _ in unique}
+    involved: dict[str, list[str]] = {}  # existing session id -> names of batch files it contains
+    all_known = True
+    for f, sha, _ in unique:
+        sids = _sessions_with_sha(repo, sha)
+        all_known = all_known and bool(sids)
+        for sid in sids:
+            involved.setdefault(sid, []).append(f.name)
+    if all_known and any({s.sha256 for s in repo.list_source_files(sid)} == batch for sid in involved):
+        log.info("joined files are exactly an existing session; nothing to import")
+        return []
+
+    profile = generic_profile()
+    prepared: list[Prepared] = []
+    for f, sha, info in unique:
+        start, source = resolve_start(f, profile, info)
+        prepared.append(Prepared(path=f, sha256=sha, start=start, info=info, start_source=source))
+    ordered, mode = join_order(prepared)  # JoinError (a ValueError) propagates
+
+    found: list[str] = []
+    for sid, names in involved.items():
+        existing = repo.get_session(sid)
+        label = (existing.title if existing else None) or sid
+        found.append(
+            f"「{'、'.join(names)}」は取り込み済みの録音「{label}」にも含まれています。"
+            "新しい録音にまとめたので、古い録音が不要なら削除してください。"
+        )
+    if mode == "filename":
+        found.append(NOTICE_FILENAME_ORDER)
+
+    try:
+        sid = write_session(
+            cfg,
+            repo,
+            paths,
+            ordered,
+            input_type=InputType.upload,
+            input_device=None,
+            title=title,
+            template=template,
+            locations=locations,
+            meta={
+                "original_name": ordered[0].path.name,
+                "original_names": [p.path.name for p in ordered],
+                "start_source": ordered[0].start_source,
+                "joined": len(ordered),
+                "join_order": mode,
+            },
+        )
+    except Exception as e:
+        log.exception("joined import of %s failed", ordered[0].path)
+        if errors is None:
+            raise
+        errors.append(f"{ordered[0].path.name}: {e}")
+        return []
+    if notices is not None:
+        notices.extend(found)
+    if move:  # every copy was verified by write_session
+        for item in ordered:
+            _remove_original(item.path, errors)
+    return [sid]

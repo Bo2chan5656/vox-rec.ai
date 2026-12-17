@@ -1,0 +1,574 @@
+"""JSON API of the web UI (design: web owner F). Every handler opens its own repository."""
+
+from __future__ import annotations
+
+import logging
+import mimetypes
+import re
+import shutil
+import uuid
+from pathlib import Path
+from typing import Annotated, Literal
+
+from fastapi import APIRouter, Body, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse, JSONResponse, Response
+from pydantic import BaseModel, ConfigDict, Field
+from starlette.datastructures import UploadFile
+
+from voicevault.config import Config
+from voicevault.export import markdown as export_markdown
+from voicevault.ingest import cut as ingest_cut
+from voicevault.ingest import upload as ingest_upload
+from voicevault.jobs import control
+from voicevault.jobs.locations import COLAB_STEPS, locations_for_choice
+from voicevault.jobs.queue import enqueue_session
+from voicevault.jobs.spawn import spawn_background_runner
+from voicevault.models import SessionStatus, Step
+from voicevault.recorder import client as recorder_client
+from voicevault.summarize.names import summary_text
+from voicevault.web.deps import (
+    cfg_of,
+    check_template,
+    open_db,
+    paths_of,
+    require_idle,
+    require_session,
+)
+from voicevault.web.render import (
+    job_dict,
+    jobs_active,
+    jobs_stoppable,
+    segment_dict,
+    session_dict,
+    session_summary_dict,
+    speaker_names,
+    speakers_list,
+    status_label,
+    summary_dict,
+    summary_meta,
+)
+
+log = logging.getLogger("voicevault.web.api")
+router = APIRouter(prefix="/api")
+
+UPLOAD_CHUNK = 1024 * 1024
+MAX_SPEAKERS = 20
+STEP_NAMES = {s.value for s in Step}
+COLAB_STEP_NAMES = {s.value for s in COLAB_STEPS}
+
+
+def _spawn(cfg: Config) -> None:
+    spawn_background_runner(cfg.source_path)
+
+
+# --------------------------------------------------------------------------- request bodies
+class _Body(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class SessionPatch(_Body):
+    title: str | None = Field(default=None, max_length=200)
+    template: str | None = None
+    diarization_enabled: bool | None = None
+    num_speakers: int | None = Field(default=None, ge=1, le=MAX_SPEAKERS)
+    min_speakers: int | None = Field(default=None, ge=1, le=MAX_SPEAKERS)
+    max_speakers: int | None = Field(default=None, ge=1, le=MAX_SPEAKERS)
+    locations: dict[str, str] | None = None
+    allow_external: bool | None = None
+
+
+class ReprocessBody(_Body):
+    from_step: Step
+    location: Literal["local", "colab"] | None = None
+
+
+class SummarizeBody(_Body):
+    template: str | None = None
+    location: Literal["local", "colab"] | None = None
+
+
+class DiarizeBody(_Body):
+    location: Literal["local", "colab"] | None = None
+
+
+class SpeakerBody(_Body):
+    name: str = Field(max_length=100)
+
+
+class CutBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    from_: str = Field(alias="from", max_length=40)
+    to: str = Field(max_length=40)
+    title: str | None = Field(default=None, max_length=200)
+
+
+class AutoBody(_Body):
+    enabled: bool
+
+
+class StartBody(_Body):
+    device: str | None = Field(default=None, max_length=200)
+
+
+# --------------------------------------------------------------------------- sessions
+@router.get("/sessions")
+def list_sessions(request: Request, limit: int = 200, offset: int = 0, status: SessionStatus | None = None) -> dict:
+    limit = max(1, min(limit, 1000))
+    with open_db(request) as repo:
+        sessions = repo.list_sessions(limit=limit, offset=max(0, offset), status=status)
+        return {"sessions": [session_summary_dict(s, cfg_of(request)) for s in sessions]}
+
+
+@router.get("/sessions/{sid}")
+def get_session(request: Request, sid: str) -> dict:
+    with open_db(request) as repo:
+        session = require_session(repo, sid)
+        speakers = repo.list_speakers(sid)
+        names = speaker_names(speakers)
+        latest = repo.latest_summary(sid)
+        return {
+            "session": session_dict(session, cfg_of(request)),
+            "speakers": speakers_list(speakers),
+            "segments": [segment_dict(seg, names) for seg in repo.list_segments(sid)],
+            "summary": summary_dict(latest, summary_text(repo, latest)) if latest else None,
+            "summaries": [summary_meta(s) for s in repo.list_summaries(sid)],
+            "jobs": [job_dict(j) for j in repo.list_jobs(sid)],
+        }
+
+
+@router.get("/sessions/{sid}/jobs")
+def get_jobs(request: Request, sid: str) -> dict:
+    """Light-weight status for polling."""
+    with open_db(request) as repo:
+        session = require_session(repo, sid)
+        jobs = repo.list_jobs(sid)
+        return {
+            "status": SessionStatus(session.status).value,
+            "status_label": status_label(session.status),
+            "active": jobs_active(jobs),
+            "stoppable": jobs_stoppable(jobs),
+            "jobs": [job_dict(j) for j in jobs],
+        }
+
+
+@router.get("/sessions/{sid}/summaries/{version}")
+def get_summary(request: Request, sid: str, version: int) -> dict:
+    with open_db(request) as repo:
+        require_session(repo, sid)
+        for sm in repo.list_summaries(sid):
+            if sm.version == version:
+                return summary_dict(sm, summary_text(repo, sm))
+    raise HTTPException(404, "その版の要約は見つかりません。")
+
+
+@router.patch("/sessions/{sid}")
+def patch_session(request: Request, sid: str, body: SessionPatch) -> dict:
+    cfg = cfg_of(request)
+    given = body.model_dump(exclude_unset=True)
+    fields: dict = {}
+    with open_db(request) as repo:
+        session = require_session(repo, sid)
+        if "title" in given:
+            title = (given["title"] or "").strip()
+            fields["title"] = title or None
+        if given.get("template") is not None:
+            fields["template"] = check_template(cfg, given["template"])
+        if given.get("diarization_enabled") is not None:
+            fields["diarization_enabled"] = given["diarization_enabled"]
+        if given.get("allow_external") is not None:
+            fields["allow_external"] = given["allow_external"]
+        for key in ("num_speakers", "min_speakers", "max_speakers"):
+            if key in given:
+                fields[key] = given[key]
+        lo = fields.get("min_speakers", session.min_speakers)
+        hi = fields.get("max_speakers", session.max_speakers)
+        if lo is not None and hi is not None and lo > hi:
+            raise HTTPException(400, "話者数の最小値は最大値以下にしてください。")
+        if given.get("locations") is not None:
+            locations = given["locations"]
+            if any(k not in STEP_NAMES for k in locations):
+                raise HTTPException(400, "処理場所の指定が正しくありません。")
+            if any(k not in COLAB_STEP_NAMES for k in locations):
+                raise HTTPException(400, "Colab で処理できるのは文字起こし・話者分離・要約だけです。")
+            if any(v not in ("local", "colab") for v in locations.values()):
+                raise HTTPException(400, "処理場所は local か colab で指定してください。")
+            fields["locations"] = locations
+        updated = repo.update_session(sid, **fields) if fields else session
+        return {"session": session_dict(updated, cfg)}
+
+
+def _rmtree(path: Path) -> bool:
+    """Remove a directory tree, making read-only entries writable when needed."""
+
+    def onerror(func, p, _exc):  # noqa: ANN001
+        Path(p).parent.chmod(0o700)
+        Path(p).chmod(0o600)
+        func(p)
+
+    try:
+        shutil.rmtree(path, onerror=onerror)
+    except OSError:
+        log.exception("failed to remove %s", path)
+        return False
+    return True
+
+
+@router.delete("/sessions/{sid}")
+def delete_session(request: Request, sid: str) -> dict:
+    paths = paths_of(request)
+    with open_db(request) as repo:
+        require_session(repo, sid)
+        require_idle(repo, sid)
+        repo.delete_session(sid)
+    session_dir = paths.session_dir(sid)
+    removed = True
+    if session_dir.exists():
+        # Never follow a symlink out of the sessions tree.
+        if session_dir.is_symlink() or not session_dir.resolve().is_relative_to(paths.sessions.resolve()):
+            raise HTTPException(500, "セッションのフォルダが想定外の場所にあるため、ファイルは削除しませんでした。")
+        removed = _rmtree(session_dir)
+    return {"deleted": True, "files_removed": removed}
+
+
+# --------------------------------------------------------------------------- processing
+def _enqueue(request: Request, sid: str, from_step: Step, *, before=None) -> dict:
+    cfg = cfg_of(request)
+    with open_db(request) as repo:
+        require_session(repo, sid)
+        require_idle(repo, sid)
+        if before is not None:
+            before(repo)
+        enqueue_session(repo, sid, from_step=from_step)
+        status = repo.get_session(sid).status  # type: ignore[union-attr]
+    _spawn(cfg)
+    return {"queued": True, "from_step": from_step.value, "status": SessionStatus(status).value}
+
+
+def _set_locations(sid: str, location: str | None, steps: tuple[Step, ...]):  # noqa: ANN202
+    """A ``before`` hook that stores an explicit per-session choice for ``steps`` (no-op without one)."""
+
+    def before(repo) -> None:  # noqa: ANN001
+        if location is None:
+            return
+        session = repo.get_session(sid)
+        merged = dict(session.locations) if session and isinstance(session.locations, dict) else {}
+        merged.update({s.value: location for s in steps})
+        repo.update_session(sid, locations=merged)
+
+    return before
+
+
+@router.post("/sessions/{sid}/reprocess")
+def reprocess(request: Request, sid: str, body: ReprocessBody) -> dict:
+    return _enqueue(request, sid, body.from_step, before=_set_locations(sid, body.location, COLAB_STEPS))
+
+
+@router.post("/sessions/{sid}/diarize")
+def diarize(request: Request, sid: str, body: Annotated[DiarizeBody | None, Body()] = None) -> dict:
+    set_location = _set_locations(sid, body.location if body else None, (Step.diarize,))
+
+    def before(repo) -> None:  # noqa: ANN001
+        repo.update_session(sid, diarization_enabled=True)
+        set_location(repo)
+
+    return _enqueue(request, sid, Step.diarize, before=before)
+
+
+@router.post("/sessions/{sid}/summarize")
+def summarize(request: Request, sid: str, body: Annotated[SummarizeBody | None, Body()] = None) -> dict:
+    cfg = cfg_of(request)
+    template = check_template(cfg, body.template) if body and body.template else None
+    set_location = _set_locations(sid, body.location if body else None, (Step.summarize,))
+
+    def before(repo) -> None:  # noqa: ANN001
+        if template is not None:
+            repo.update_session(sid, template=template)
+        set_location(repo)
+
+    return _enqueue(request, sid, Step.summarize, before=before)
+
+
+@router.post("/sessions/{sid}/stop")
+def stop(request: Request, sid: str) -> dict:
+    """Stop this session's processing (design §14). Runs in the worker thread pool (may wait ~15 s)."""
+    cfg = cfg_of(request)
+    with open_db(request) as repo:
+        require_session(repo, sid)
+    try:
+        result = control.request_stop(cfg, session_id=sid)
+    except LookupError:
+        raise HTTPException(404, "セッションが見つかりません。") from None
+    with open_db(request) as repo:
+        session = require_session(repo, sid)
+        jobs = repo.list_jobs(sid)
+    return {
+        **result.to_dict(),
+        "status": SessionStatus(session.status).value,
+        "status_label": status_label(session.status),
+        "active": jobs_active(jobs),
+        "stoppable": jobs_stoppable(jobs),
+        "jobs": [job_dict(j) for j in jobs],
+    }
+
+
+# --------------------------------------------------------------------------- speakers, cut, export
+@router.put("/sessions/{sid}/speakers/{label}")
+def rename_speaker(request: Request, sid: str, label: str, body: SpeakerBody) -> dict:
+    with open_db(request) as repo:
+        require_session(repo, sid)
+        try:
+            repo.rename_speaker(sid, label, body.name)
+        except LookupError:
+            raise HTTPException(404, "話者が見つかりません。") from None
+        speakers = speakers_list(repo.list_speakers(sid))
+        refresh_export = bool(repo.list_jobs(sid))
+        if refresh_export:  # like `speakers rename`: rewrite export.md with the new name
+            enqueue_session(repo, sid, only=[Step.export])
+    if refresh_export:
+        _spawn(cfg_of(request))
+    return {"speakers": speakers}
+
+
+@router.post("/sessions/{sid}/cut")
+def cut(request: Request, sid: str, body: CutBody) -> dict:
+    cfg = cfg_of(request)
+    paths = paths_of(request)
+    title = (body.title or "").strip() or None
+    with open_db(request) as repo:
+        session = require_session(repo, sid)
+        try:
+            start_ms = ingest_cut.parse_time_spec(body.from_, session)
+            end_ms = ingest_cut.parse_time_spec(body.to, session)
+            if start_ms >= end_ms:
+                raise HTTPException(400, "終了位置は開始位置より後にしてください。")
+            new_sid = ingest_cut.cut_session(cfg, repo, paths, sid, start_ms, end_ms, title=title)
+        except NotImplementedError:
+            raise HTTPException(501, "切り出し機能はまだ実装されていません。") from None
+        except ValueError as e:
+            raise HTTPException(400, str(e) or "範囲の指定が正しくありません。") from None
+        if not repo.list_jobs(new_sid):  # cut_session may already have queued it
+            enqueue_session(repo, new_sid)
+    _spawn(cfg)
+    return {"session_id": new_sid, "start_ms": start_ms, "end_ms": end_ms}
+
+
+@router.get("/sessions/{sid}/export.md")
+def export_md(request: Request, sid: str) -> Response:
+    with open_db(request) as repo:
+        require_session(repo, sid)
+        try:
+            text = export_markdown.render_session(repo, sid)
+        except NotImplementedError:
+            raise HTTPException(501, "書き出し機能はまだ実装されていません。") from None
+    return Response(
+        text,
+        media_type="text/markdown; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{sid}.md"'},
+    )
+
+
+# --------------------------------------------------------------------------- audio
+@router.get("/sessions/{sid}/audio")
+def audio(request: Request, sid: str) -> Response:
+    """Serve work/audio16k.wav, else the first source file. Range requests are handled by FileResponse."""
+    paths = paths_of(request)
+    with open_db(request) as repo:
+        require_session(repo, sid)
+        sources = repo.list_source_files(sid)
+    candidate = paths.work_dir(sid) / "audio16k.wav"
+    if not candidate.is_file() and sources:
+        candidate = paths.abs(sources[0].path)
+    if not candidate.is_file() or not candidate.resolve().is_relative_to(paths.data_dir.resolve()):
+        raise HTTPException(404, "音声ファイルが見つかりません。")
+    media_type = mimetypes.guess_type(candidate.name)[0] or "application/octet-stream"
+    return FileResponse(candidate, media_type=media_type, headers={"Cache-Control": "private, no-cache"})
+
+
+# --------------------------------------------------------------------------- upload
+_UNSAFE = re.compile(r"[^\w.\- ()（）・ー]")
+
+
+def safe_filename(name: str | None) -> str:
+    """Base name only (no directories), with odd characters replaced and a bounded length."""
+    base = Path((name or "").replace("\\", "/")).name.strip().lstrip(".")
+    base = _UNSAFE.sub("_", base)
+    if not base:
+        return "upload"
+    stem, dot, ext = base.rpartition(".")
+    if dot and len(base) > 150:
+        return stem[: 150 - len(ext) - 1] + "." + ext
+    return base[:150]
+
+
+def _run_import(
+    cfg: Config,
+    paths,  # noqa: ANN001
+    files: list[Path],
+    title: str | None,
+    template: str | None = None,
+    locations: dict[str, str] | None = None,
+    join: bool = False,
+) -> tuple[list[str], list[str], list[str], int]:
+    """Import the saved uploads -> ``(session ids, errors, notices, joined)``.
+
+    ``joined`` is the number of files that really went into one joined session (0 otherwise, e.g. when
+    ``join`` fell back to a single-file import because the files were identical).
+
+    Unreadable files are reported per file instead of failing the batch (except when joining, where
+    ``import_files`` raises ``ValueError`` so no part is silently left out).
+    """
+    from voicevault.db import open_repo
+
+    errors: list[str] = []
+    notices: list[str] = []
+    repo = open_repo(paths)
+    try:
+        ids = ingest_upload.import_files(
+            cfg,
+            repo,
+            paths,
+            files,
+            title=title,
+            move=True,
+            errors=errors,
+            template=template,
+            locations=locations,
+            join=join,
+            notices=notices,
+        )
+        created = repo.get_session(ids[0]) if join and len(ids) == 1 else None
+        joined = int(created.meta.get("joined") or 0) if created else 0
+    finally:
+        repo.close()
+    return ids, errors, notices, joined
+
+
+def _rename_in(message: str, shown: dict[str, str]) -> str:
+    """Show the name the user picked wherever a saved upload's name appears in ``message``."""
+    for saved_name, name in shown.items():
+        if saved_name != name:
+            message = message.replace(saved_name, name)
+    return message
+
+
+def _form_flag(value: object) -> bool:
+    return isinstance(value, str) and value.strip().lower() in {"1", "true", "on"}
+
+
+@router.post("/upload")
+async def upload(request: Request) -> JSONResponse:
+    cfg = cfg_of(request)
+    paths = paths_of(request)
+    form = await request.form()
+    upload_dir = paths.run / "uploads" / uuid.uuid4().hex
+    try:
+        items = [f for f in form.getlist("files") if isinstance(f, UploadFile)]
+        if not items:
+            raise HTTPException(400, "ファイルが選択されていません。")
+        title_raw = form.get("title")
+        title = title_raw.strip() if isinstance(title_raw, str) and title_raw.strip() else None
+        template_raw = form.get("template")
+        template = check_template(cfg, template_raw) if isinstance(template_raw, str) and template_raw.strip() else None
+        location_raw = form.get("location")
+        try:
+            locations = locations_for_choice(location_raw.strip() if isinstance(location_raw, str) else None)
+        except ValueError:
+            raise HTTPException(400, "処理場所の指定が正しくありません。") from None
+        join = _form_flag(form.get("join"))
+        upload_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        saved: list[Path] = []
+        shown: dict[str, str] = {}  # saved name -> name the user picked (for error messages)
+        for i, item in enumerate(items):
+            name = safe_filename(item.filename)
+            slot = upload_dir / f"{i:03d}"  # one dir per file: keeps the user's file name (order, messages)
+            slot.mkdir(mode=0o700)
+            dest = slot / name
+            with dest.open("wb") as out:
+                while chunk := await item.read(UPLOAD_CHUNK):
+                    await run_in_threadpool(out.write, chunk)
+            saved.append(dest)
+            shown[dest.name] = name
+        try:
+            ids, errors, notices, joined = await run_in_threadpool(
+                _run_import, cfg, paths, saved, title, template, locations, join
+            )
+        except NotImplementedError:
+            raise HTTPException(501, "取り込み機能はまだ実装されていません。") from None
+        except ValueError as e:
+            raise HTTPException(400, _rename_in(str(e), shown) or "このファイルは取り込めません。") from None
+        errors = [_rename_in(msg, shown) for msg in errors]
+        notices = [_rename_in(msg, shown) for msg in notices]
+        joining = join and len(saved) >= 2
+        if joining:  # nothing new: these files are exactly an already imported recording
+            skipped = len(saved) if not ids and not errors else 0
+        else:
+            skipped = max(0, len(saved) - len(ids) - len(errors))  # duplicates of already imported files
+        if not ids and errors:
+            raise HTTPException(400, "\n".join(errors))
+        if ids and cfg.input.import_.auto_process:
+            _spawn(cfg)
+        return JSONResponse(
+            {
+                "sessions": ids,
+                "errors": errors,
+                "skipped": skipped,
+                "notices": notices,
+                "joined": joined,
+            }
+        )
+    finally:
+        await form.close()
+        shutil.rmtree(upload_dir, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------- recorder
+def _recorder_call(what: str, func, *args):  # noqa: ANN001, ANN202
+    try:
+        return func(*args)
+    except NotImplementedError:
+        raise HTTPException(501, "録音機能はまだ実装されていません。") from None
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001 - surface the recorder's message to the user
+        log.warning("recorder %s failed: %s", what, e)
+        raise HTTPException(502, f"録音サービスのエラー（{what}）: {e}") from None
+
+
+_ACTION_LABELS = {"stop": "停止", "pause": "一時停止", "resume": "再開"}
+
+
+@router.get("/recorder")
+def recorder_status(request: Request) -> dict:
+    cfg = cfg_of(request)
+    status = _recorder_call("状態取得", recorder_client.get_status, cfg)
+    auto = bool(status.get("auto_enabled")) if status else cfg.input.auto_record.enabled
+    return {"running": status is not None, "status": status, "auto_enabled": auto}
+
+
+@router.post("/recorder/auto")
+def recorder_auto(request: Request, body: AutoBody) -> dict:
+    cfg = cfg_of(request)
+    _recorder_call("自動録音", recorder_client.set_auto, cfg, body.enabled)
+    cfg.input.auto_record.enabled = body.enabled
+    return {"ok": True, "auto_enabled": body.enabled}
+
+
+@router.post("/recorder/{action}")
+def recorder_action(
+    request: Request,
+    action: Literal["start", "stop", "pause", "resume"],
+    body: Annotated[StartBody | None, Body()] = None,
+) -> dict:
+    cfg = cfg_of(request)
+    if action == "start":
+        result = _recorder_call("録音開始", recorder_client.start_manual, cfg, body.device if body else None)
+    else:
+        result = _recorder_call(_ACTION_LABELS[action], getattr(recorder_client, action), cfg)
+    # The client answers {"ok": bool, "status": {...}, "error": "..."}; ok:false is an error for the UI.
+    if isinstance(result, dict) and "ok" in result:
+        if not result.get("ok"):
+            raise HTTPException(409, result.get("error") or "録音サービスがこの操作を受け付けませんでした。")
+        result = result.get("status")
+    return {"ok": True, "status": result}

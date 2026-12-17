@@ -1,0 +1,76 @@
+[project]
+name = "voicevault"
+version = "0.1.0"
+description = "Local-first recorder, transcriber, diarizer and summarizer for DJI Mic Mini 2S on macOS"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.165.0",
+    "httpx>=0.29.0",
+    "huggingface-hub>=2.5.0",
+    "jinja2>=3.1.6",
+    "keyring>=25.7.0",
+    "markdown-it-py>=4.3.0",
+    "numpy>=2.5.5",
+    "pydantic>=2",
+    "pyobjc-framework-avfoundation>=13.1 ; sys_platform == 'darwin'",
+    "python-multipart>=0.0.34",
+    "ruamel-yaml>=0.19.1",
+    "sounddevice>=0.5.6",
+    "soundfile>=0.14.0",
+    "typer>=0.29.3",
+    "uvicorn>=0.54.0",
+]
+
+[project.optional-dependencies]
+faster = ["faster-whisper"]
+diarize = ["pyannote.audio>=4.0", "torch"]
+vad = ["onnxruntime"]
+all = ["faster-whisper", "pyannote.audio>=4.0", "torch", "onnxruntime"]
+
+[project.scripts]
+voicevault = "voicevault.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/voicevault"]
+# Non-Python package data (all under src/voicevault, so `packages` already ships it; listed explicitly
+# so a future exclude/.gitignore rule cannot silently drop it).
+artifacts = [
+    "src/voicevault/data/*.yaml",
+    "src/voicevault/data/devices/*.yaml",
+    "src/voicevault/data/templates/*.md",
+    "src/voicevault/web/templates/**",
+    "src/voicevault/web/static/**",
+]
+exclude = ["**/__pycache__", "**/*.pyc"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/voicevault", "tests", "docs", "pyproject.toml", "README.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-m \"not models and not hardware\" --import-mode=importlib"
+markers = [
+    "models: needs model weights (not run by default)",
+    "hardware: needs real devices / microphone (not run by default)",
+    "slow: slow test",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["B008"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+]

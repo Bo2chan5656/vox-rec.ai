@@ -1,0 +1,144 @@
+# VoiceVault の設定ファイル
+# 変更したら、録音サービス（voicevault watch）や Web UI を起動し直してください。
+# 環境変数 VOICEVAULT_DATA_DIR があれば data_dir より優先します。
+
+mode: local                      # local（server は将来検討）
+data_dir: ~/VoiceVault           # 録音・文字起こし・DB の置き場所（iCloud などの同期フォルダは避ける）
+run_condition: on_power          # 処理を始める条件: immediate（すぐ） | on_power（電源接続時のみ） | on_idle（アイドル時のみ）
+idle_minutes: 5                  # on_idle のときの無操作時間（分）
+
+input:
+  live:
+    devices: ["Wireless Mic Rx"] # 入力デバイス名（部分一致）。先に見つかったものを使う
+    chunk_minutes: 5             # 録音を何分ごとのファイルに分けて書き出すか
+    downmix_identical_channels: true  # ch1 と ch2 が同じならモノラルで保存する
+    block_ms: 100                # 入力を読み取る単位（ミリ秒）
+  auto_record:
+    enabled: false               # 自動録音（TX の電源と連動）
+    trigger: auto                # auto | digital_zero（レシーバー） | device_presence（Bluetooth）
+    zero_seconds: 1.0            # 全サンプルが0の状態がこの秒数続いたら、TX の OFF とみなす
+    on_confirm_seconds: 0.2      # 0でないサンプルがこの秒数続いたら、TX の ON とみなす
+    preroll_seconds: 3           # 録音の先頭を取りこぼさないためのリングバッファ（秒）
+    min_session_seconds: 30      # これより短い自動録音は破棄する（秒）
+    reconnect_grace_seconds: 120 # 一時的な切断をこの秒数まで同じ録音として続ける
+    poll_seconds: 2.0            # device_presence のときのデバイス一覧の確認間隔（秒）
+    notify: true                 # 録音の開始・終了を通知する
+  import:
+    auto_process: true           # 取り込んだら自動で処理を始める
+    merge_max_gap_seconds: 2     # 時刻が連続する分割ファイルを1つのセッションにまとめるときの許容すき間（秒）
+    delete_after_import: false   # 取り込み後に TX 側のファイルを削除する（ハッシュ検証済みのものだけ）
+    prefer_variant: orig         # orig | edited | both
+  profiles_dir: ~/.config/voicevault/devices   # 利用者のデバイスプロファイル
+
+preprocess:
+  loudnorm: true                 # ラウドネスを正規化する
+  target_lufs: -18
+  vad:
+    backend: auto                # auto | silero | energy
+    min_speech_ms: 250
+    min_silence_ms: 600
+    pad_ms: 200
+    max_chunk_minutes: 10        # 文字起こしを再開できる単位（分）
+
+asr:
+  engine: auto                   # auto | whisper_cpp | faster_whisper | fake
+  model: kotoba-whisper-v2.0
+  language: ja
+  initial_prompt: ""             # 用語ヒント
+  hallucination_filter: true     # 無音部分のハルシネーションや繰り返しを取り除く
+  whisper_cpp:
+    binary: whisper-cli
+    model_path: null             # null なら models/whisper/ の既定ファイル
+    model_repo: kotoba-tech/kotoba-whisper-v2.0-ggml
+    model_file: ggml-kotoba-whisper-v2.0-q5_0.bin
+    threads: null                # null なら自動
+    extra_args: []
+  faster_whisper:
+    model: kotoba-tech/kotoba-whisper-v2.0-faster
+    device: auto
+    compute_type: auto
+
+diarization:
+  enabled: true                  # 既定値。録音ごとに切り替えられ、後からも実行できる
+  pipeline: pyannote/speaker-diarization-community-1   # "fake" も可
+  device: auto                   # auto | mps | cpu
+  num_speakers: auto             # auto | 人数（整数）
+  min_speakers: 1
+  max_speakers: 6
+
+llm:
+  provider: auto                 # auto | ollama | openai | fake
+  base_url: http://127.0.0.1:11434/v1
+  model: qwen3:8b
+  num_ctx: 16384                 # コンテキスト長（入力が切り捨てられないよう明示する）
+  temperature: 0.7               # 低すぎると Qwen3 などが同じ文を繰り返し続ける（モデル推奨値）
+  max_output_tokens: 4096        # 1回の応答の上限トークン数。繰り返しに陥っても時間切れまで生成し続けないようにする
+  options:                       # Ollama に渡すサンプリング設定（繰り返し防止。OpenAI 互換では top_p などだけ送る）。書くと全体が置き換わる
+    top_p: 0.8
+    top_k: 20
+    min_p: 0.0
+    repeat_penalty: 1.05
+  keep_alive: 0                  # 0 なら要約1件を作り終えたらすぐメモリから解放する（要約中の呼び出しの間は読み込んだまま）
+  api_key_env: null              # API キーを読む環境変数名（ローカルの Ollama なら不要）
+  chunk_chars: 6000              # 長い文字起こしを分けて要約するときの1チャンクの文字数
+  timeout_seconds: 900
+
+summary:
+  default_template: general      # general | meeting | lecture | 1on1 など
+  templates_dir: ~/.config/voicevault/templates   # 利用者の要約テンプレート
+  auto_title: true               # 要約からタイトルを自動で付ける
+
+qa:                              # 録音への質問（録音のページの「AI に質問」・voicevault ask）
+  keep_alive: 5m                 # Mac で答えたあと、モデルをメモリに残しておく時間（続けての質問で読み直さないため）
+  colab_idle_minutes: 10         # Colab で答えたあと、次の質問を待って VM を借りたままにする時間（分。0 ならすぐ返す）
+  max_question_chars: 2000       # 質問の最大文字数
+  history_turns: 3               # プロンプトに含める、同じ録音の直近の質問と答えの組の数
+  summary_max_chars: 4000        # プロンプトに含める要約の最大文字数（超えたら行の境目で切る）
+
+processing:
+  # 処理場所の既定。既定として Colab を使うには colab.enabled も true にする（録音ごとに明示的に Colab を選んだ場合は enabled が false でも Colab で処理する）
+  preset: local                  # local（すべて Mac） | colab（文字起こし・話者分離・要約を Colab） | colab-text（要約だけ Colab）
+  steps: {}                      # ステップごとの上書き（transcribe・diarize・summarize のみ）。例: { diarize: local }
+  colab_fallback_hours: 24       # Colab を使えない状態がこの時間続いたら Mac で処理する（0 なら待ち続ける）
+
+colab:
+  enabled: false                 # 全体のスイッチ（既定の preset・steps にだけ効く）。false なら既定は Mac（録音ごとに明示した Colab は有効）
+  cli: colab                     # Colab CLI のパスまたはコマンド名（名前だけなら PATH と ~/.local/bin を探す）
+  accelerators: [L4, T4]         # VM を借りるときに順に試す GPU（L4 は 24GB で約 1.7 CU/時、T4 は 16GB で約 1.2 CU/時）
+  allocate_rounds: 3             # accelerators を何周試すか
+  allocate_backoff_seconds: 20   # 周の間の待ち時間（秒）
+  session_prefix: voicevault     # VoiceVault が借りる VM の名前の接頭辞（後片付けはこの接頭辞の VM だけ）
+  command_timeout_seconds: 300   # VM の作成・アップロード・ダウンロード・停止の時間制限（秒）
+  exec_timeout_seconds: 3600     # VM 上の処理1回の時間制限（秒）
+  purge_cli_history: true        # VM を止めたら Colab CLI の実行履歴ファイルを消す
+  part_minutes: 10               # 音声を送るときの1ファイルの長さ（分。無音の位置で区切る）
+  upload_format: flac            # 送る音声の形式（flac のみ対応。opus は将来）
+  asr:
+    model: large-v3              # Colab で使う faster-whisper のモデル名
+    compute_type: float16
+    beam_size: 5
+    vad_filter: true             # faster-whisper 内蔵の音声区間検出（Silero VAD）を使う
+  llm:
+    model: qwen3:30b-a3b-instruct-2507-q4_K_M   # Colab の VM 上の Ollama で使うモデル（19GB。L4 の 24GB に収まる）
+    num_ctx: 16384               # コンテキスト長
+    models_by_accelerator:       # 借りた GPU ごとのモデル（上の model より優先。GPU 名は大文字小文字を区別しない）
+      T4: qwen3:14b              # T4 は 16GB なので 19GB のモデルは載らない
+  cu_rates:                      # GPU ごとのコンピュートユニット（CU）の消費レートの目安（CU/時。GPU 名は大文字小文字を区別しない）
+    T4: 1.19                     # 使用量の画面で、実際のレートが記録できなかったときに使う（公式の値ではなく目安）
+    L4: 1.71
+    A100: 5.40
+  yen_per_cu: null               # 1 CU あたりの円（設定すると使用量の画面に円の目安も出す。例: 100 CU が 1,179 円なら 11.79）
+  # 旧設計（Google Drive で受け渡し）の項目。読み込めるが使わない
+  drive_dir: ""
+  delete_after_pull: true
+  view_export: false
+
+privacy:
+  default_allow_external_text: false   # 文字起こしを外部の AI に送ることを既定で許可しない
+
+ui:
+  host: 127.0.0.1                # Web UI の待ち受けアドレス（外部に公開しない）
+  port: 8765
+
+experimental:
+  dji_usb_control: false         # [実験的] レシーバー経由で TX の内部録音を操作する

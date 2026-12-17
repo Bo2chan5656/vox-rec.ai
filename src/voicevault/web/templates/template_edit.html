@@ -1,0 +1,99 @@
+{% extends "base.html" %}
+{% set nav = "templates" %}
+{% block title %}{% if mode == "new" %}テンプレートを作成{% else %}テンプレートを編集{% endif %} - VoiceVault{% endblock %}
+{% block head %}<link rel="stylesheet" href="{{ asset('templates.css') }}">{% endblock %}
+{% block content %}
+<p class="crumb small"><a href="/templates">← 要約テンプレート</a></p>
+<form id="tpl-form" autocomplete="off" novalidate
+      data-mode="{{ mode }}" data-name="{{ form.name }}" data-kind="{{ detail.kind if detail else '' }}"
+      data-max-section="{{ max_section }}">
+  <section class="card">
+    <div class="row between">
+      <h1>{% if mode == "new" %}テンプレートを作成{% elif detail.kind == "builtin" %}同梱のテンプレートを編集{% else %}テンプレートを編集{% endif %}</h1>
+      <div class="tpl-save-row">
+        <span id="tpl-dirty" class="muted small" hidden>未保存の変更があります</span>
+        <button type="submit" id="tpl-save" class="btn btn-primary">保存</button>
+      </div>
+    </div>
+    <p id="tpl-error" class="tpl-error" role="alert" hidden></p>
+    {% if mode == "new" and copy_of %}
+    <p class="muted small">「{{ copy_of.title }}」（<code>{{ copy_of.name }}</code>）を元にしています。</p>
+    {% endif %}
+    {% if mode == "edit" %}
+    <p class="small">
+      <span class="badge kind-{{ detail.kind }}">{{ detail.kind_label }}</span>
+      {% if detail.is_default %}<span class="badge tpl-default">既定</span>{% endif %}
+    </p>
+    {% if detail.kind == "builtin" %}
+    <p class="muted small">同梱のファイルは書き換えません。保存すると、同じ名前のあなたのテンプレートが作られ、同梱より優先されます。</p>
+    {% elif detail.kind == "override" %}
+    <p class="muted small">同梱のテンプレートを上書きしています。一覧の「同梱に戻す」で上書きをやめられます。</p>
+    {% endif %}
+    {% endif %}
+
+    <div class="stack">
+      <label>名前
+        {% if mode == "new" %}
+        <input type="text" id="f-name" name="name" value="{{ form.name }}" maxlength="50" spellcheck="false" autocapitalize="off" placeholder="例: weekly-meeting" aria-describedby="name-help">
+        <span id="name-help" class="muted small">半角の小文字英数字・ハイフン・アンダースコア（50文字まで）。作成後は変えられません。</span>
+        {% else %}
+        <input type="text" id="f-name" value="{{ form.name }}" readonly aria-describedby="name-help">
+        <span id="name-help" class="muted small">名前は変えられません。変えたいときは複製してから元を削除してください。</span>
+        {% endif %}
+      </label>
+      <label>タイトル
+        <input type="text" id="f-title" name="title" value="{{ form.title }}" maxlength="{{ max_title }}" placeholder="一覧に表示する短い名前">
+      </label>
+      <label>説明
+        <input type="text" id="f-description" name="description" value="{{ form.description }}" maxlength="{{ max_description }}" placeholder="どんな録音向けかを1行で">
+      </label>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>使えるプレースホルダー</h2>
+    <dl class="ph-legend">
+      {% for key, text in placeholders %}
+      <dt><code>{{ key }}</code></dt><dd>{{ text }}</dd>
+      {% endfor %}
+    </dl>
+    <p class="muted small">ここにないものは、そのまま文字として LLM に送られます。</p>
+    <ul id="tpl-warnings" class="tpl-warnings" aria-live="polite" hidden></ul>
+  </section>
+
+  {% for sec, label, help in [
+    ("system", "system（共通の指示）", "すべての要約で最初に渡す、守ってほしい規則です。"),
+    ("structure", "structure（出力の構成）", "出力の見出しや書き方。他の欄の {structure} の位置に入ります。空でもかまいません。"),
+    ("single", "single（1回で要約）", "文字起こしが1回で収まるときの指示です。{transcript} が必要です。"),
+    ("map", "map（長い録音のパート）", "長い録音を分けたときの、各パートへの指示です。{transcript} が必要です。"),
+    ("reduce", "reduce（メモをまとめる）", "各パートのメモをまとめて最終の要約にするときの指示です。{notes} が必要です。"),
+  ] %}
+  <section class="card tpl-section">
+    <label>{{ label }}
+      <span class="muted small">{{ help }}</span>
+      <textarea id="f-{{ sec }}" name="{{ sec }}" class="tpl-ta" spellcheck="false" rows="8">{{ form[sec] }}</textarea>
+    </label>
+    <p class="muted small tpl-count"><span data-count-for="{{ sec }}">0</span> / {{ max_section }} 文字</p>
+  </section>
+  {% endfor %}
+
+  {% if mode == "edit" and detail.kind == "override" %}
+  <section class="card">
+    <details id="tpl-builtin">
+      <summary>同梱の内容を表示</summary>
+      <p class="muted small">上書きする前の、同梱のテンプレートです。「入力欄に読み込む」を押すと、いまの入力が同梱の内容に置き換わります（保存するまでファイルは変わりません）。</p>
+      <p><button type="button" id="tpl-load-builtin" class="btn small-btn">入力欄に読み込む</button></p>
+      <div id="tpl-builtin-body" class="tpl-builtin"></div>
+    </details>
+  </section>
+  {% endif %}
+
+  <section class="card">
+    <div class="row between">
+      <p class="muted small">保存先: <code class="tpl-path">{{ templates_dir }}</code>　保存は Cmd/Ctrl + S でもできます。</p>
+      <button type="submit" class="btn btn-primary" id="tpl-save-2">保存</button>
+    </div>
+  </section>
+</form>
+{% endblock %}
+{% block scripts %}<script src="{{ asset('templates.js') }}" defer></script>{% endblock %}

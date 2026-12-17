@@ -1,0 +1,20 @@
+<section id="recorder" class="rec" data-state="stopped" aria-label="録音">
+  <span id="rec-badge" class="rec-badge">停止中</span>
+  <span id="rec-time" class="rec-time" aria-label="経過時間">00:00:00</span>
+  <span class="meter" role="meter" aria-label="入力レベル" aria-valuemin="-70" aria-valuemax="0" aria-valuenow="-70">
+    <span id="rec-meter" class="meter-fill"></span>
+  </span>
+  <span id="rec-db" class="rec-db"></span>
+  <span class="rec-actions">
+    <button type="button" id="rec-start" class="btn btn-rec" data-action="start">録音開始</button>
+    <button type="button" id="rec-pause" class="btn" data-action="pause" hidden>一時停止</button>
+    <button type="button" id="rec-resume" class="btn" data-action="resume" hidden>再開</button>
+    <button type="button" id="rec-stop" class="btn btn-stop" data-action="stop" hidden>停止</button>
+  </span>
+  <label class="auto-toggle">
+    <input type="checkbox" id="rec-auto">
+    <span>自動録音</span>
+    <span id="rec-auto-state" class="auto-state">オフ</span>
+  </label>
+  <span id="rec-msg" class="rec-msg" role="status"></span>
+</section>

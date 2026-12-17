@@ -1,0 +1,154 @@
+{
+	"systeminfo": "AVX = 0 | AVX2 = 0 | METAL = 1 | NEON = 1 | ARM_FMA = 1 | ACCELERATE = 1 |",
+	"model": {
+		"type": "large v3",
+		"multilingual": true,
+		"vocab": 51866,
+		"audio": {
+			"ctx": 1500,
+			"state": 1280,
+			"head": 20,
+			"layer": 32
+		},
+		"text": {
+			"ctx": 448,
+			"state": 1280,
+			"head": 20,
+			"layer": 2
+		},
+		"mels": 128,
+		"ftype": 8
+	},
+	"params": {
+		"model": "models/ggml-kotoba-whisper-v2.0-q5_0.bin",
+		"language": "ja",
+		"translate": false
+	},
+	"result": {
+		"language": "ja"
+	},
+	"transcription": [
+		{
+			"timestamps": {
+				"from": "00:00:00,000",
+				"to": "00:00:02,500"
+			},
+			"offsets": {
+				"from": 0,
+				"to": 2500
+			},
+			"text": "今日は会議です。",
+			"tokens": [
+				{
+					"text": "[_BEG_]",
+					"timestamps": {
+						"from": "00:00:00,000",
+						"to": "00:00:00,000"
+					},
+					"offsets": {
+						"from": 0,
+						"to": 0
+					},
+					"id": 50365,
+					"p": 0.981,
+					"t_dtw_start": -1,
+					"t_dtw": -1
+				},
+				{
+					"text": "今日は",
+					"timestamps": {
+						"from": "00:00:00,120",
+						"to": "00:00:00,800"
+					},
+					"offsets": {
+						"from": 120,
+						"to": 800
+					},
+					"id": 34850,
+					"p": 0.9,
+					"t_dtw_start": -1,
+					"t_dtw": -1
+				},
+				{
+					"text": "会議",
+					"timestamps": {
+						"from": "00:00:00,800",
+						"to": "00:00:01,600"
+					},
+					"offsets": {
+						"from": 800,
+						"to": 1600
+					},
+					"id": 25056,
+					"p": 0.8,
+					"t_dtw_start": -1,
+					"t_dtw": -1
+				},
+				{
+					"text": "です。",
+					"timestamps": {
+						"from": "00:00:01,600",
+						"to": "00:00:02,400"
+					},
+					"offsets": {
+						"from": 1600,
+						"to": 2400
+					},
+					"id": 4767,
+					"p": 0.7,
+					"t_dtw_start": -1,
+					"t_dtw": -1
+				},
+				{
+					"text": "[_TT_125]",
+					"timestamps": {
+						"from": "00:00:02,500",
+						"to": "00:00:02,500"
+					},
+					"offsets": {
+						"from": 2500,
+						"to": 2500
+					},
+					"id": 50490,
+					"p": 0.5,
+					"t_dtw_start": -1,
+					"t_dtw": -1
+				}
+			]
+		},
+		{
+			"timestamps": {
+				"from": "00:00:03,000",
+				"to": "00:00:04,000"
+			},
+			"offsets": {
+				"from": 3000,
+				"to": 4000
+			},
+			"text": "はい",
+			"tokens": [
+				{
+					"text": "<|ja|>",
+					"id": 50266,
+					"p": 0.99,
+					"t_dtw_start": -1,
+					"t_dtw": -1
+				},
+				{
+					"text": "はい",
+					"id": 5853,
+					"p": 0.6,
+					"t_dtw_start": 310,
+					"t_dtw": 360
+				},
+				{
+					"text": "[_EOT_]",
+					"id": 50257,
+					"p": 0.9,
+					"t_dtw_start": -1,
+					"t_dtw": -1
+				}
+			]
+		}
+	]
+}

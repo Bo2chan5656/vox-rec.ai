@@ -1,0 +1,272 @@
+{% extends "base.html" %}
+{% set nav = "sessions" %}
+{% block title %}{{ session.title_display }} - VoiceVault{% endblock %}
+{% block content %}
+<div id="session" data-sid="{{ session.id }}" data-offset-ms="{{ audio_offset_ms }}" data-active="{{ 'true' if jobs_active else 'false' }}">
+
+<p class="crumb"><a href="/">← 録音一覧</a>{% if parent %} ／ 切り出し元: <a href="/sessions/{{ parent.id }}">{{ parent.title_display }}</a>{% endif %}</p>
+
+<section class="card">
+  <h1 id="session-title">{{ session.title_display }}</h1>
+  <p class="meta">
+    <span>{{ session.started_at | datetime }}</span>
+    <span>長さ {{ session.duration_ms | duration }}</span>
+    <span>{{ session.input_label }}</span>
+    {% if (source_count | default(0)) > 1 %}<span>{{ source_count }} ファイルをつなげた録音</span>{% endif %}
+    <span id="session-status" class="badge st-{{ session.status }}">{{ session.status_label }}</span>
+    <span class="badge ext-{{ session.external_scope }}" title="外部送信の範囲">{{ session.external_label }}</span>
+  </p>
+</section>
+
+<section class="card" id="jobs-card">
+  <h2>処理状況</h2>
+  {% if jobs %}
+  <ol id="jobs" class="jobs">
+    {% for j in jobs %}
+    <li data-step="{{ j.step }}" data-state="{{ j.state }}">
+      <span class="job-name">{{ j.step_label }}</span>
+      <span class="badge js-{{ j.state }}">{{ j.state_label }}</span>
+      <span class="job-loc muted small" title="処理場所">{{ j.location_label }}</span>
+      <progress max="100" value="{{ (j.progress * 100) | round | int }}"{% if j.state != 'running' %} hidden{% endif %}></progress>
+      <span class="job-error">{{ j.error or '' }}</span>
+    </li>
+    {% endfor %}
+  </ol>
+  {% else %}
+  <ol id="jobs" class="jobs" hidden></ol>
+  <p class="muted" id="jobs-empty">処理はまだ登録されていません。「再処理」で開始できます。</p>
+  {% endif %}
+  {% if colab_usage %}
+  <div class="stack"><p class="meta small" id="colab-usage">
+    <span>Colab の使用量</span>
+    <span>GPU {{ colab_usage.gpu_label }}</span>
+    <span>処理時間 {{ colab_usage.duration_label }}</span>
+    <span>推定 {{ colab_usage.cu_label }} CU{% if colab_usage.yen_label %}（{{ colab_usage.yen_label }}）{% endif %}・{{ colab_usage.rate_kind }}で計算した目安{% if colab_usage.open %}・VM を使用中{% endif %}</span>
+    <a href="/colab">使用量の画面へ</a>
+  </p></div>
+  {% endif %}
+</section>
+
+<section class="card">
+  <div class="row between">
+    <h2>要約</h2>
+    <div class="row summary-tools">
+    {% if summaries | length > 1 %}
+    <nav class="versions" aria-label="要約の版">
+      {% for sm in summaries %}
+      <a href="/sessions/{{ session.id }}?v={{ sm.version }}" class="chip{% if summary and sm.version == summary.version %} on{% endif %}" title="{{ sm.template }} / {{ sm.model }} / {{ sm.created_at | datetime }}">v{{ sm.version }}</a>
+      {% endfor %}
+    </nav>
+    {% endif %}
+    {% if summary %}
+    <button type="button" id="summary-copy" class="btn small-btn" title="要約をコピーします（時刻は省きます）">コピー</button>
+    {% endif %}
+    </div>
+  </div>
+  {% set _lst = latest_summary_template | default(none) %}
+  {% set _titles = template_titles | default({}) %}
+  {% set _stale = _lst and _lst != session.template %}
+  <div id="summary-notice" class="notice" role="status" data-summary-template="{{ _lst or '' }}"{% if not _stale %} hidden{% endif %}>
+    <p>この要約は「<span id="notice-old">{{ _titles.get(_lst, _lst) if _lst else '' }}</span>」テンプレートで作られています。現在のテンプレートは「<span id="notice-new">{{ _titles.get(session.template, session.template) }}</span>」です。</p>
+    <button type="button" id="resummarize-btn" class="btn btn-primary small-btn">「<span id="resummarize-title">{{ _titles.get(session.template, session.template) }}</span>」で要約し直す</button>
+  </div>
+  {% if summary %}
+  <p class="muted small">版 {{ summary.version }}／テンプレート {{ _titles.get(summary.template, summary.template) }}／モデル {{ summary.model }}／{{ summary.created_at | datetime }}</p>
+  <div class="md" id="summary-body" data-summary-version="{{ summary.version }}">{{ summary_html | safe }}</div>
+  <script type="application/json" id="summary-copy-data">{{ {"markdown": summary_copy_markdown | default(''), "html": summary_copy_html | default('')} | tojson }}</script>
+  {% else %}
+  <p class="muted">要約はまだありません。</p>
+  {% endif %}
+</section>
+
+{% set _qa_msgs = qa_messages | default([]) %}
+{% set _qa_idle = qa_colab_idle_minutes | default(10) %}
+{% set _qa_loc = qa_default_location | default('local') %}
+<section class="card" id="qa-card" aria-labelledby="qa-title"
+  data-default-location="{{ _qa_loc }}"
+  data-idle-minutes="{{ _qa_idle }}"
+  data-colab-enabled="{{ 'true' if colab_enabled else 'false' }}"
+  data-summarize-location="{{ 'colab' if effective_locations.get('summarize') == 'Colab' else 'local' }}">
+  <div class="row between">
+    <h2 id="qa-title">AI に質問</h2>
+    <button type="button" id="qa-clear" class="btn small-btn"{% if not _qa_msgs %} hidden{% endif %}>履歴を消す</button>
+  </div>
+  <p class="muted small">この録音の要約と文字起こしをもとに AI が答えます。答えの中の時刻を押すと、その位置から再生します。</p>
+  <p id="qa-empty" class="muted small"{% if _qa_msgs %} hidden{% endif %}>まだ質問はありません。</p>
+  <ol id="qa-list" class="qa-list" aria-live="polite"{% if not _qa_msgs %} hidden{% endif %}>
+    {% for m in _qa_msgs %}
+    <li class="qa-item" data-id="{{ m.id }}" data-state="{{ m.state }}">
+      <div class="qa-q"><span class="qa-who">質問</span><div class="qa-text">{{ m.question }}</div></div>
+      <div class="qa-a">
+        <span class="qa-who">AI</span>
+        <div class="qa-text">{% if m.state == 'done' %}{{ m.answer or '' }}{% elif m.state == 'failed' %}{{ m.error or '回答できませんでした。' }}{% elif m.state == 'cancelled' %}中止しました{% elif m.state == 'running' %}回答を作成中…{% else %}順番待ち…{% endif %}</div>
+        <div class="qa-meta muted small">{{ m.location_label | default('') }}{% if m.model %}・{{ m.model }}{% endif %}{% if m.context_mode == 'excerpt' %}・文字起こしが長いため、質問に関係しそうな部分だけを参照しました。{% endif %}</div>
+      </div>
+    </li>
+    {% endfor %}
+  </ol>
+  <p id="qa-vm" class="qa-vm small" hidden>
+    <span id="qa-vm-text"></span>
+    <button type="button" id="qa-release" class="btn small-btn">今すぐ返却</button>
+  </p>
+  <form id="qa-form" class="qa-form" autocomplete="off">
+    <label>質問
+      <textarea id="qa-question" name="question" rows="3" maxlength="2000" placeholder="例：結論は何でしたか？"></textarea>
+    </label>
+    <div class="row">
+      <label>処理場所
+        <select id="qa-location" name="location">
+          <option value="local"{% if _qa_loc != 'colab' or not colab_enabled %} selected{% endif %}>Mac</option>
+          {% if colab_enabled %}<option value="colab"{% if _qa_loc == 'colab' %} selected{% endif %}>Colab</option>{% endif %}
+        </select>
+      </label>
+      <button type="submit" id="qa-submit" class="btn btn-primary" disabled>質問する</button>
+      <span class="muted small">Cmd/Ctrl + Enter でも送信できます</span>
+    </div>
+    <p id="qa-colab-hint" class="notice small"{% if _qa_loc != 'colab' or not colab_enabled %} hidden{% endif %}>Colab を選ぶと、要約と文字起こしのテキストを Google Colab の VM に送ります。最初の質問は VM の準備に数分かかります。{% if _qa_idle | int > 0 %}最後の回答から{{ _qa_idle }}分たつと VM を自動で返します。{% else %}答えたあと、VM はすぐに返します。{% endif %}</p>
+  </form>
+</section>
+
+<section class="card">
+  <div class="row between">
+    <h2>文字起こし</h2>
+    <label class="small"><input type="checkbox" id="follow" checked> 再生に合わせてスクロール</label>
+  </div>
+  {% if speakers %}
+  <ul class="speakers" id="speakers">
+    {% for sp in speakers %}
+    <li>
+      <form class="speaker-form" data-label="{{ sp.label }}" autocomplete="off">
+        <span class="swatch spk-{{ loop.index0 % 6 }}"></span>
+        <input type="text" name="name" value="{{ sp.display_name or '' }}" placeholder="{{ sp.name }}" maxlength="100" aria-label="{{ sp.name }} の名前">
+        <button type="submit" class="btn small-btn">名前を保存</button>
+      </form>
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  {% if segments %}
+  <ol class="transcript" id="transcript">
+    {% for seg in segments %}
+    <li class="seg" data-start="{{ seg.start_ms }}" data-end="{{ seg.end_ms }}" tabindex="0" role="button" title="ここから再生">
+      <span class="ts">{{ seg.start_ms | timestamp }}</span>
+      {% if seg.speaker %}<span class="spk spk-{{ seg.speaker_index % 6 }}" data-label="{{ seg.speaker }}">{{ seg.speaker_name }}</span>{% endif %}
+      <span class="txt">{{ seg.text }}</span>
+    </li>
+    {% endfor %}
+  </ol>
+  {% else %}
+  <p class="muted">文字起こしはまだありません。</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>処理の操作</h2>
+  {% set loc_diarize = effective_locations['diarize'] %}
+  {% set loc_summarize = effective_locations['summarize'] %}
+  {% set loc_all = effective_all_label %}
+  <div class="actions">
+    <form id="reprocess-form" class="inline">
+      <label>再処理（開始ステップ）
+        <select name="from_step">
+          {% for st in steps %}<option value="{{ st.value }}">{{ st.label }}から</option>{% endfor %}
+        </select>
+      </label>
+      <label>処理場所
+        <select name="location">
+          <option value="">現在の設定（{{ loc_all }}）</option>
+          <option value="local">Mac</option>
+          <option value="colab">Colab</option>
+        </select>
+      </label>
+      <button type="submit" class="btn">再処理</button>
+    </form>
+    <form id="diarize-form" class="inline">
+      <label>処理場所
+        <select name="location">
+          <option value="">現在の設定（{{ loc_diarize }}）</option>
+          <option value="local">Mac</option>
+          <option value="colab">Colab</option>
+        </select>
+      </label>
+      <button type="submit" class="btn">話者分離を実行</button>
+    </form>
+    <form id="summarize-form" class="inline">
+      <label>テンプレート
+        <select name="template">
+          {% for t in templates %}<option value="{{ t.name }}"{% if t.name == session.template %} selected{% endif %}>{{ t.title }}</option>{% endfor %}
+        </select>
+      </label>
+      <label>処理場所
+        <select name="location">
+          <option value="">現在の設定（{{ loc_summarize }}）</option>
+          <option value="local">Mac</option>
+          <option value="colab">Colab</option>
+        </select>
+      </label>
+      <button type="submit" class="btn">再要約</button>
+      <a class="small" href="/templates">テンプレートを編集</a>
+    </form>
+    <button type="button" id="stop-btn" class="btn btn-danger" title="実行中・処理待ちの処理を止めます"{% if not jobs_stoppable %} hidden{% endif %}>停止</button>
+    <a class="btn" href="/api/sessions/{{ session.id }}/export.md" download>Markdown書き出し</a>
+    <button type="button" id="delete-btn" class="btn btn-danger">削除</button>
+  </div>
+</section>
+
+<details class="card">
+  <summary><h2>編集</h2></summary>
+  <form id="edit-form" class="stack" autocomplete="off">
+    <label>タイトル
+      <input type="text" name="title" value="{{ session.title or '' }}" maxlength="200">
+    </label>
+    <label>要約テンプレート
+      <select name="template">
+        {% for t in templates %}<option value="{{ t.name }}"{% if t.name == session.template %} selected{% endif %}>{{ t.title }}</option>{% endfor %}
+      </select>
+    </label>
+    <label class="check"><input type="checkbox" name="diarization_enabled"{% if session.diarization_enabled %} checked{% endif %}> 話者分離を行う</label>
+    <fieldset>
+      <legend>話者数</legend>
+      <label class="check"><input type="radio" name="speaker_mode" value="auto"{% if speaker_mode == 'auto' %} checked{% endif %}> 自動</label>
+      <label class="check"><input type="radio" name="speaker_mode" value="fixed"{% if speaker_mode == 'fixed' %} checked{% endif %}> 固定
+        <input type="number" name="num_speakers" min="1" max="20" value="{{ session.num_speakers if session.num_speakers is not none else '' }}" class="num"> 人</label>
+      <label class="check"><input type="radio" name="speaker_mode" value="range"{% if speaker_mode == 'range' %} checked{% endif %}> 範囲
+        <input type="number" name="min_speakers" min="1" max="20" value="{{ session.min_speakers if session.min_speakers is not none else '' }}" class="num"> 〜
+        <input type="number" name="max_speakers" min="1" max="20" value="{{ session.max_speakers if session.max_speakers is not none else '' }}" class="num"> 人</label>
+    </fieldset>
+    <label>処理場所
+      <select name="location">
+        {% for value, label in [('default', '既定（設定に従う）'), ('local', 'Mac'), ('colab', 'Colab（音声を含む）'), ('colab-text', 'Colab（要約のみ）')] %}
+        <option value="{{ value }}"{% if value == session.location_choice %} selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+        {% if session.location_choice == 'custom' %}<option value="custom" selected>カスタム（変更しない）</option>{% endif %}
+      </select>
+    </label>
+    <p class="muted small" id="effective-locations" data-labels="{{ steps_labels | tojson | forceescape }}" data-enabled="{{ 'true' if colab_enabled else 'false' }}">現在の設定では：<span id="effective-list">{% for step, label in effective_locations.items() %}{{ steps_labels[step] }}＝{{ label }}{% if not loop.last %}、{% endif %}{% endfor %}</span><span id="effective-note">{% if not colab_enabled %}（既定では Mac で処理します。この録音で Colab を選ぶと Colab で処理します）{% endif %}</span></p>
+    <label class="check"><input type="checkbox" name="allow_external"{% if session.allow_external %} checked{% endif %}> 外部送信（テキストのみ）を許可する<span class="muted small">　Phase 1a では</span></label>
+    <div><button type="submit" class="btn btn-primary">保存</button></div>
+  </form>
+</details>
+
+<details class="card">
+  <summary><h2>範囲を切り出す</h2></summary>
+  <form id="cut-form" class="stack" autocomplete="off">
+    <p class="muted small">新しいセッションとして切り出します。形式: <code>MM:SS</code>、<code>HH:MM:SS</code>（録音内の経過時間）、<code>@HH:MM</code>（時計の時刻）。</p>
+    <div class="row">
+      <label>開始<input type="text" name="from" required placeholder="例 05:00" size="10"></label>
+      <label>終了<input type="text" name="to" required placeholder="例 12:30" size="10"></label>
+    </div>
+    <label>タイトル（任意）<input type="text" name="title" maxlength="200"></label>
+    <div><button type="submit" class="btn">切り出す</button></div>
+  </form>
+</details>
+
+</div>
+
+{% if audio_ok %}
+<div class="player" id="player-bar">
+  <audio id="player" controls preload="metadata" src="/api/sessions/{{ session.id }}/audio"></audio>
+</div>
+{% endif %}
+{% endblock %}
+{% block scripts %}<script src="{{ asset('session.js') }}" defer></script><script src="{{ asset('qa.js') }}" defer></script>{% endblock %}

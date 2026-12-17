@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% set nav = "templates" %}
+{% block title %}要約テンプレート - VoiceVault{% endblock %}
+{% block head %}<link rel="stylesheet" href="{{ asset('templates.css') }}">{% endblock %}
+{% block content %}
+<section class="card">
+  <div class="row between">
+    <div>
+      <h1>要約テンプレート</h1>
+      <p class="muted small">要約のときに LLM へ渡す指示の雛形です。同梱のテンプレートを編集して保存すると、同じ名前のあなたのテンプレートが同梱より優先されます。</p>
+    </div>
+    <a class="btn btn-primary" href="/templates/new">新規作成</a>
+  </div>
+  <p class="muted small">保存先: <code class="tpl-path">{{ templates_dir }}</code></p>
+</section>
+
+<section id="tpl-list" class="tpl-list">
+  {% for t in templates %}
+  <article class="card tpl" data-name="{{ t.name }}" data-title="{{ t.title }}" data-kind="{{ t.kind }}" data-default="{{ 'true' if t.is_default else 'false' }}">
+    <div class="tpl-head">
+      <h2 class="tpl-title">{{ t.title }}</h2>
+      <span class="badge kind-{{ t.kind }}">{{ t.kind_label }}</span>
+      {% if t.is_default %}<span class="badge tpl-default">既定</span>{% endif %}
+    </div>
+    <p class="muted small tpl-name"><code>{{ t.name }}</code></p>
+    {% if t.description %}<p class="tpl-desc">{{ t.description }}</p>{% endif %}
+    <div class="tpl-actions">
+      <a class="btn small-btn" href="/templates/{{ t.name }}/edit">編集</a>
+      <a class="btn small-btn" href="/templates/new?from={{ t.name | urlencode }}">複製</a>
+      {% if not t.is_default %}<button type="button" class="btn small-btn" data-act="default">既定にする</button>{% endif %}
+      {% if t.kind == "override" %}
+      <button type="button" class="btn small-btn btn-danger" data-act="restore">同梱に戻す</button>
+      {% elif t.kind == "user" and not t.is_default %}
+      <button type="button" class="btn small-btn btn-danger" data-act="delete">削除</button>
+      {% endif %}
+    </div>
+  </article>
+  {% else %}
+  <p class="card empty muted">テンプレートがありません。</p>
+  {% endfor %}
+</section>
+{% endblock %}
+{% block scripts %}<script src="{{ asset('templates.js') }}" defer></script>{% endblock %}

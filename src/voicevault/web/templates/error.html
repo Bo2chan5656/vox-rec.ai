@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}エラー - VoiceVault{% endblock %}
+{% block content %}
+<section class="card">
+  <h1>{{ status }}</h1>
+  <p>{{ message }}</p>
+  <p><a href="/">一覧へ戻る</a></p>
+</section>
+{% endblock %}
