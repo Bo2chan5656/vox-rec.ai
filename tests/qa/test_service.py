@@ -272,3 +272,15 @@ def test_answer_pending_sends_the_summary_with_current_names(cfg, repo, recordin
     qa.answer_pending(cfg, repo, m.id, client, location="local", model="qwen3:8b")
     assert seen["summary"] == "### 要点\n- 承認（佐藤）"
     assert "承認（佐藤）" in client.calls[0][1]["content"]
+
+
+def test_answer_pending_sends_merged_speakers_as_one(cfg, repo, recording):
+    s = recording(summary=False)
+    names = {"SPEAKER_00": "田中", "SPEAKER_01": "話者2"}
+    repo.add_summary(s.id, template="general", model="fake", markdown="- 承認（話者2）", speaker_names=names)
+    repo.merge_speakers(s.id, "SPEAKER_01", "SPEAKER_00")
+    m = qa.ask(cfg, repo, s.id, "誰が承認した？", "local")
+    client = FakeClient(cfg)
+    qa.answer_pending(cfg, repo, m.id, client, location="local", model="qwen3:8b")
+    sent = client.calls[0][1]["content"]
+    assert "承認（田中）" in sent and "田中: 来月に承認します" in sent and "話者2" not in sent

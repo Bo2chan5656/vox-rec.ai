@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime
 
 from markdown_it import MarkdownIt
 
@@ -15,6 +16,8 @@ from voicevault.jobs.locations import (
     external_scope,
     resolve_location,
 )
+from voicevault.jobs.overview import QueueItem
+from voicevault.jobs.queue import MAX_ATTEMPTS
 from voicevault.models import (
     SESSION_STATUS_LABELS,
     InputType,
@@ -24,6 +27,7 @@ from voicevault.models import (
     Session,
     SessionStatus,
     Speaker,
+    SpeakerMerge,
     Step,
     Summary,
     speaker_display,
@@ -157,6 +161,17 @@ def status_label(status: SessionStatus | str) -> str:
         return str(status)
 
 
+def display_status(session: Session, item: QueueItem | None) -> tuple[str, str]:
+    """``(badge code, label)`` shown for a recording (design §20).
+
+    ``sessions.status`` keeps the name of the last finished step while the next one only waits
+    (「文字起こし中」 although nothing runs), so a waiting recording is shown as 「待機中」.
+    """
+    if item is not None and item.state == "waiting" and item.reason != "colab":
+        return ("waiting", "再試行待ち" if item.reason == "retry" else "待機中")
+    return SessionStatus(session.status).value, status_label(session.status)
+
+
 LOCATION_LABELS: dict[str, str] = {"local": "Mac", "colab": "Colab"}
 
 
@@ -223,6 +238,7 @@ def session_summary_dict(s: Session, cfg: Config | None = None) -> dict:
         "external_label": external_label(s, cfg),
         "diarization_enabled": s.diarization_enabled,
         "template": s.template,
+        "category_id": s.category_id,
     }
 
 
@@ -261,6 +277,24 @@ def speakers_list(speakers: list[Speaker]) -> list[dict]:
         {"label": sp.label, "display_name": sp.display_name, "name": names[sp.label], "total_ms": sp.total_ms}
         for sp in speakers
     ]
+
+
+def merged_speakers_list(merges: list[SpeakerMerge], speakers: list[Speaker]) -> list[dict]:
+    """The merged speakers for the 「分ける」 list (design §21).
+
+    An unnamed one is called by its number before any merge; 「元の話者1」 if a speaker of today has that name.
+    """
+    names = speaker_names(speakers)
+    everyone = sorted({*names, *(m.label for m in merges)})
+    out = []
+    for m in merges:
+        if m.into_label not in names:
+            continue  # without effect at the moment (diarization switched off)
+        name = speaker_display(m.label, m.display_name, everyone.index(m.label))
+        if not m.display_name and name in names.values():
+            name = f"元の{name}"
+        out.append({"label": m.label, "name": name, "into": m.into_label, "into_name": names[m.into_label]})
+    return out
 
 
 def segment_dict(seg: Segment, names: dict[str, str]) -> dict:
@@ -304,6 +338,26 @@ def summary_dict(sm: Summary, text: str) -> dict:
     return d
 
 
+def elapsed_seconds(start: str | None, end: str | None = None) -> int | None:
+    """Whole seconds from ``start`` to ``end`` (default: now); None if unknown."""
+    if not start:
+        return None
+    try:
+        stop = parse_iso(end) if end else datetime.now().astimezone()
+        return max(0, int((stop - parse_iso(start)).total_seconds()))
+    except ValueError:
+        return None
+
+
+def _job_elapsed(j: Job) -> int | None:
+    """How long the step has been running, or took (None unless running or done)."""
+    if j.state is JobState.running:
+        return elapsed_seconds(j.started_at)
+    if j.state is JobState.done and j.finished_at:
+        return elapsed_seconds(j.started_at, j.finished_at)
+    return None
+
+
 def job_dict(j: Job) -> dict:
     step = Step(j.step).value
     state = JobState(j.state).value
@@ -317,6 +371,10 @@ def job_dict(j: Job) -> dict:
         "progress": j.progress,
         "error": j.error,
         "attempts": j.attempts,
+        "rerun": j.rerun,
+        "started_at": j.started_at,
+        "finished_at": j.finished_at,
+        "elapsed_s": _job_elapsed(j),
         "updated_at": j.updated_at,
     }
 
@@ -328,3 +386,73 @@ def jobs_active(jobs: list[Job]) -> bool:
 def jobs_stoppable(jobs: list[Job]) -> bool:
     """Whether the 「停止」 button makes sense: something is running, queued or waiting for Colab."""
     return any(JobState(j.state).value in STOPPABLE_JOB_STATES for j in jobs)
+
+
+# --------------------------------------------------------------------------- processing queue (design §20)
+def queue_kind_label(item: QueueItem) -> str:
+    if item.kind == "refresh":
+        return "書き出しの更新"
+    if item.kind == "rerun":
+        return f"再処理（{STEP_LABELS[Step(item.from_step).value]}から）"
+    return "新規"
+
+
+def queue_reason_label(item: QueueItem) -> str | None:
+    """Why the recording waits (None for the running one)."""
+    if item.reason == "retry":
+        return f"前回失敗（{item.attempts}/{MAX_ATTEMPTS} 回）。次の実行で再試行"
+    return {
+        "colab": "Colab を使えないため待機",
+        "interrupted": "前回の処理が途中で終わりました",
+        "power": "電源につながっていません",
+        "idle": "操作中のため待機",
+        "queue": "前の処理が終わるのを待っています",
+        "not_started": "まだ始まっていません",
+    }.get(item.reason or "")
+
+
+def queue_status_line(item: QueueItem) -> str:
+    """One line about a recording, e.g. ``再処理中（要約から）1/2：要約`` or ``待ち 2 番目：電源に…``."""
+    if item.state == "running":
+        doing = "処理中"
+        if item.kind == "refresh":
+            doing = "書き出しを更新中 "
+        elif item.kind == "rerun":
+            doing = f"再処理中（{STEP_LABELS[Step(item.from_step).value]}から）"
+        else:
+            doing += " "
+        return f"{doing}{item.step_index}/{item.step_total}：{STEP_LABELS[Step(item.step).value]}"
+    prefix = "" if item.kind == "new" else f"{queue_kind_label(item)}・"
+    return f"{prefix}待ち {item.position} 番目：{queue_reason_label(item)}"
+
+
+def queue_item_dict(item: QueueItem) -> dict:
+    """A running or waiting recording for ``/api/queue`` and the session page."""
+    step = Step(item.step).value
+    return {
+        "session_id": item.session_id,
+        "url": f"/sessions/{item.session_id}",
+        "title": item.title,
+        "recorded_at_label": fmt_datetime(item.recorded_at),
+        "state": item.state,
+        "kind": item.kind,
+        "kind_label": queue_kind_label(item),
+        "from_step": Step(item.from_step).value,
+        "step": step,
+        "step_label": STEP_LABELS[step],
+        "step_index": item.step_index,
+        "step_total": item.step_total,
+        "location": item.location,
+        "location_label": LOCATION_LABELS.get(item.location, item.location),
+        "progress": item.progress,
+        "started_at": item.started_at,
+        "queued_at": item.queued_at,
+        "elapsed_s": elapsed_seconds(item.started_at) if item.state == "running" else None,
+        "position": item.position,
+        "reason": item.reason,
+        "reason_label": queue_reason_label(item),
+        "detail": item.detail,
+        "attempts": item.attempts,
+        "blocked": item.blocked,
+        "status_line": queue_status_line(item),
+    }

@@ -16,14 +16,17 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from dataclasses import fields as dc_fields
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from voicevault.ids import new_session_id, now_iso, parse_iso
 from voicevault.models import (
+    CATEGORY_COLORS,
+    MAX_CATEGORY_NAME,
+    Category,
     InputType,
     Job,
     JobState,
@@ -34,6 +37,7 @@ from voicevault.models import (
     SessionStatus,
     SourceFile,
     Speaker,
+    SpeakerMerge,
     Step,
     Summary,
     Word,
@@ -166,7 +170,37 @@ ALTER TABLE summaries ADD COLUMN speaker_names TEXT;
 """label -> name used in the transcript sent to the LLM (JSON object; NULL for older rows). Lets
 renamed speakers be substituted into the stored summary when it is shown (design §18)."""
 
-MIGRATIONS: list[str] = [_SCHEMA_V1, _SCHEMA_V2, _SCHEMA_V3, _SCHEMA_V4]
+_SCHEMA_V5 = """
+CREATE TABLE categories (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+  color INTEGER NOT NULL DEFAULT 0,
+  position INTEGER NOT NULL,
+  created_at TEXT NOT NULL
+);
+ALTER TABLE sessions ADD COLUMN category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL;
+CREATE INDEX idx_sessions_category ON sessions(category_id);
+ALTER TABLE jobs ADD COLUMN queued_at TEXT;
+ALTER TABLE jobs ADD COLUMN rerun INTEGER NOT NULL DEFAULT 0;
+"""
+"""Categories of recordings (design §19); when a job was queued and whether it is a rerun (design §20)."""
+
+_SCHEMA_V6 = """
+CREATE TABLE speaker_merges (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  label TEXT NOT NULL,
+  into_label TEXT NOT NULL,
+  display_name TEXT,
+  name_moved INTEGER NOT NULL DEFAULT 0,
+  total_ms INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (session_id, label)
+);
+ALTER TABLE segments ADD COLUMN merged_from TEXT;
+"""
+"""Speakers merged into another one by the user, so that it can be undone (design §21)."""
+
+MIGRATIONS: list[str] = [_SCHEMA_V1, _SCHEMA_V2, _SCHEMA_V3, _SCHEMA_V4, _SCHEMA_V5, _SCHEMA_V6]
 """MIGRATIONS[i] upgrades user_version i -> i+1. Append only; never edit a released entry."""
 
 SCHEMA_VERSION = len(MIGRATIONS)
@@ -175,6 +209,21 @@ _SESSION_JSON = {"locations": dict, "gaps": list, "meta": dict}
 _SESSION_BOOL = {"diarization_enabled", "allow_external"}
 _SESSION_COLUMNS = [f.name for f in dc_fields(Session)]
 _SESSION_UPDATABLE = set(_SESSION_COLUMNS) - {"id", "created_at", "updated_at"}
+
+SESSION_SORTS = ("new", "old", "category", "title", "long")
+"""Values of ``sort`` accepted by :meth:`Repository.search_sessions` (design §19)."""
+
+# Titles are shown stripped (blank = 無題), so they are compared without surrounding blanks, tabs, newlines
+# and full-width spaces.
+_TITLE_KEY = "TRIM(COALESCE(s.title, ''), char(32, 9, 10, 13, 12288))"
+_SORT_KEYS: dict[str, str] = {
+    "new": "",
+    "old": "s.started_at, ",
+    "category": "c.position IS NULL, c.position, c.id, ",
+    "title": f"{_TITLE_KEY} = '', {_TITLE_KEY} COLLATE NOCASE, ",
+    "long": "s.duration_ms IS NULL, s.duration_ms DESC, ",
+}
+"""ORDER BY prefix per sort; ``started_at DESC, id DESC`` always follows and makes the order total."""
 
 
 def _dumps(value: Any) -> str:
@@ -236,6 +285,12 @@ def row_to_speaker(row: sqlite3.Row) -> Speaker:
     return Speaker(**dict(row))
 
 
+def row_to_speaker_merge(row: sqlite3.Row) -> SpeakerMerge:
+    d = dict(row)
+    d["name_moved"] = bool(d["name_moved"])
+    return SpeakerMerge(**d)
+
+
 def row_to_summary(row: sqlite3.Row) -> Summary:
     d = dict(row)
     raw = d.get("speaker_names")
@@ -247,7 +302,12 @@ def row_to_job(row: sqlite3.Row) -> Job:
     d = dict(row)
     d["step"] = Step(d["step"])
     d["state"] = JobState(d["state"])
+    d["rerun"] = bool(d["rerun"])
     return Job(**d)
+
+
+def row_to_category(row: sqlite3.Row) -> Category:
+    return Category(**dict(row))
 
 
 def row_to_question(row: sqlite3.Row) -> QaMessage:
@@ -270,6 +330,46 @@ def _word_to_dict(w: Word | dict) -> dict:
     if isinstance(w, dict):
         return {"start_ms": w["start_ms"], "end_ms": w["end_ms"], "text": w["text"], "p": w.get("p")}
     return {"start_ms": w.start_ms, "end_ms": w.end_ms, "text": w.text, "p": w.p}
+
+
+def _like_pattern(term: str) -> str:
+    """``%term%`` for ``LIKE ? ESCAPE '\\'`` with the wildcards in ``term`` taken literally."""
+    escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+def _session_filter(
+    category: int | Literal["none"] | None, statuses: Collection[SessionStatus] | None, text: str | None
+) -> tuple[str, list[Any]]:
+    """``WHERE ...`` (or an empty string) over ``sessions s`` and its parameters, shared by
+    :meth:`Repository.search_sessions` and :meth:`Repository.count_sessions`."""
+    where: list[str] = []
+    params: list[Any] = []
+    if category == "none":
+        where.append("s.category_id IS NULL")
+    elif isinstance(category, str):
+        raise ValueError(f"unknown category filter: {category!r}")
+    elif category is not None:
+        where.append("s.category_id = ?")
+        params.append(category)
+    if statuses is not None:
+        values = sorted({SessionStatus(s).value for s in statuses})
+        where.append(f"s.status IN ({','.join('?' * len(values))})")  # IN () matches nothing
+        params += values
+    for term in (text or "").split():
+        where.append(
+            """(s.title LIKE ? ESCAPE '\\' OR EXISTS (
+                 SELECT 1 FROM summaries m WHERE m.session_id = s.id AND m.markdown LIKE ? ESCAPE '\\'
+                   AND m.version = (SELECT MAX(version) FROM summaries WHERE session_id = s.id)))"""
+        )
+        params += [_like_pattern(term)] * 2
+    return (" WHERE " + " AND ".join(where) if where else ""), params
+
+
+def _check_color(color: int) -> int:
+    if isinstance(color, bool) or not isinstance(color, int) or not 0 <= color < CATEGORY_COLORS:
+        raise ValueError("色の指定が正しくありません。")
+    return color
 
 
 class Repository:
@@ -381,6 +481,45 @@ class Repository:
         params += [-1 if limit is None else limit, offset]
         return [row_to_session(r) for r in self.conn.execute(sql, params)]
 
+    def search_sessions(
+        self,
+        *,
+        category: int | Literal["none"] | None = None,
+        statuses: Collection[SessionStatus] | None = None,
+        text: str | None = None,
+        sort: str = "new",
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[Session]:
+        """Sessions matching every given filter, ordered by ``sort`` (design §19).
+
+        - ``category``: an id, ``"none"`` for uncategorised sessions, None for no filter
+        - ``statuses``: None for no filter; an empty collection matches nothing
+        - ``text``: whitespace-separated terms, all of which must occur in the title or in the latest
+          summary version (as stored; case-insensitive for ASCII). Blank means no filter
+        - ``sort``: one of :data:`SESSION_SORTS`, else ValueError. ``new`` / ``old`` by ``started_at``,
+          ``category`` by category position (uncategorised last), ``title`` (untitled last), ``long``
+          longest first (unknown length last); ties are newest first
+        """
+        if sort not in _SORT_KEYS:
+            raise ValueError(f"unknown sort: {sort!r}")
+        where, params = _session_filter(category, statuses, text)
+        sql = f"""SELECT s.* FROM sessions s LEFT JOIN categories c ON c.id = s.category_id{where}
+                  ORDER BY {_SORT_KEYS[sort]}s.started_at DESC, s.id DESC LIMIT ? OFFSET ?"""
+        params += [-1 if limit is None else limit, offset]
+        return [row_to_session(r) for r in self.conn.execute(sql, params)]
+
+    def count_sessions(
+        self,
+        *,
+        category: int | Literal["none"] | None = None,
+        statuses: Collection[SessionStatus] | None = None,
+        text: str | None = None,
+    ) -> int:
+        """Number of sessions :meth:`search_sessions` finds with the same filters (without a limit)."""
+        where, params = _session_filter(category, statuses, text)
+        return self.conn.execute(f"SELECT COUNT(*) FROM sessions s{where}", params).fetchone()[0]
+
     def update_session(self, sid: str, **fields: Any) -> Session:
         """Update columns by name (JSON columns take Python values). Bumps ``updated_at``.
 
@@ -401,6 +540,94 @@ class Repository:
     def delete_session(self, sid: str) -> None:
         """Delete the session row (children cascade). Files on disk are the caller's job."""
         self.conn.execute("DELETE FROM sessions WHERE id = ?", (sid,))
+
+    # --- categories (design §19) --------------------------------------------------------
+    def list_categories(self) -> list[Category]:
+        """All categories in display order."""
+        return [row_to_category(r) for r in self.conn.execute("SELECT * FROM categories ORDER BY position, id")]
+
+    def get_category(self, cid: int) -> Category | None:
+        row = self.conn.execute("SELECT * FROM categories WHERE id = ?", (cid,)).fetchone()
+        return row_to_category(row) if row else None
+
+    def _category_name(self, name: str, *, exclude: int | None = None) -> str:
+        """Normalised ``name`` (blanks trimmed, runs of whitespace incl. full-width -> one space).
+
+        Raises ValueError with a message for the user if it is empty, too long, or the name of another
+        category (ignoring case; ``exclude`` is the category being renamed). Call inside a transaction.
+        """
+        value = " ".join(name.split())
+        if not value:
+            raise ValueError("カテゴリの名前を入力してください。")
+        if len(value) > MAX_CATEGORY_NAME:
+            raise ValueError(f"カテゴリの名前は {MAX_CATEGORY_NAME} 文字以内にしてください。")
+        # Compared in Python: NOCASE (the UNIQUE constraint) only folds ASCII letters.
+        if any(c.id != exclude and c.name.casefold() == value.casefold() for c in self.list_categories()):
+            raise ValueError(f"同じ名前のカテゴリがあります: {value}")
+        return value
+
+    def add_category(self, name: str, *, color: int | None = None) -> Category:
+        """Append a category. ``color`` defaults to the least used color (the lowest number on a tie).
+
+        Raises ValueError (message for the user) for an invalid name (:meth:`_category_name`) or color.
+        """
+        with self.transaction():
+            value = self._category_name(name)
+            if color is None:
+                used = [c.color for c in self.list_categories()]
+                color = min(range(CATEGORY_COLORS), key=used.count)
+            cur = self.conn.execute(
+                """INSERT INTO categories (name, color, position, created_at)
+                   VALUES (?, ?, (SELECT COALESCE(MAX(position), -1) + 1 FROM categories), ?)""",
+                (value, _check_color(color), now_iso()),
+            )
+            category = self.get_category(int(cur.lastrowid or 0))
+        assert category is not None
+        return category
+
+    def update_category(self, cid: int, *, name: str | None = None, color: int | None = None) -> Category:
+        """Rename and/or recolor (None = unchanged). LookupError if missing, ValueError as in :meth:`add_category`."""
+        with self.transaction():
+            current = self.get_category(cid)
+            if current is None:
+                raise LookupError(f"category not found: {cid}")
+            new_name = current.name if name is None else self._category_name(name, exclude=cid)
+            new_color = current.color if color is None else _check_color(color)
+            self.conn.execute("UPDATE categories SET name = ?, color = ? WHERE id = ?", (new_name, new_color, cid))
+            category = self.get_category(cid)
+        assert category is not None
+        return category
+
+    def delete_category(self, cid: int) -> int:
+        """Delete a category and close the gap in the positions. Its sessions stay, uncategorised.
+
+        Returns how many sessions became uncategorised. Raises LookupError if the category is missing.
+        """
+        with self.transaction():
+            count = self.count_sessions(category=cid)
+            if self.conn.execute("DELETE FROM categories WHERE id = ?", (cid,)).rowcount == 0:
+                raise LookupError(f"category not found: {cid}")
+            self._set_category_order([c.id for c in self.list_categories()])
+        return count
+
+    def reorder_categories(self, ids: list[int]) -> list[Category]:
+        """Set the display order. ValueError unless ``ids`` is a permutation of the existing category ids."""
+        with self.transaction():
+            existing = {c.id for c in self.list_categories()}
+            if len(ids) != len(existing) or set(ids) != existing:
+                raise ValueError("カテゴリの一覧が変わっています。画面を読み込み直してください。")
+            self._set_category_order(ids)
+            return self.list_categories()
+
+    def _set_category_order(self, ids: list[int]) -> None:
+        self.conn.executemany("UPDATE categories SET position = ? WHERE id = ?", list(enumerate(ids)))
+
+    def category_counts(self) -> dict[int | None, int]:
+        """Sessions per category id, in display order and including empty ones; None = uncategorised (always there)."""
+        rows = self.conn.execute("SELECT category_id, COUNT(*) AS n FROM sessions GROUP BY category_id")
+        found = {r["category_id"]: r["n"] for r in rows}
+        keys: list[int | None] = [*(c.id for c in self.list_categories()), None]
+        return {k: found.get(k, 0) for k in keys}
 
     # --- source files -------------------------------------------------------------------
     def add_source_file(
@@ -456,8 +683,9 @@ class Repository:
         with self.transaction():
             self.conn.execute("DELETE FROM segments WHERE session_id = ?", (sid,))
             self.conn.executemany(
-                """INSERT INTO segments (session_id, seq, start_ms, end_ms, text, confidence, speaker, words)
-                   VALUES (?,?,?,?,?,?,?,?)""",
+                """INSERT INTO segments (session_id, seq, start_ms, end_ms, text, confidence, speaker, words,
+                     merged_from)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
                 [
                     (
                         sid,
@@ -468,6 +696,7 @@ class Repository:
                         s.confidence,
                         s.speaker,
                         _dumps([_word_to_dict(w) for w in s.words]),
+                        s.merged_from,
                     )
                     for i, s in enumerate(segments)
                 ],
@@ -510,6 +739,124 @@ class Repository:
         )
         if cur.rowcount == 0:
             raise LookupError(f"speaker not found: {sid} {label}")
+
+    # --- merged speakers (design §21) -------------------------------------------------------------
+    def _get_speaker(self, sid: str, label: str) -> Speaker:
+        row = self.conn.execute("SELECT * FROM speakers WHERE session_id = ? AND label = ?", (sid, label)).fetchone()
+        if row is None:
+            raise LookupError(f"speaker not found: {sid} {label}")
+        return row_to_speaker(row)
+
+    def list_speaker_merges(self, sid: str) -> list[SpeakerMerge]:
+        """The merged speakers by label. ``into_label`` may be missing from :meth:`list_speakers` (e.g. while
+        diarization is switched off); such an entry has no effect."""
+        rows = self.conn.execute("SELECT * FROM speaker_merges WHERE session_id = ? ORDER BY label", (sid,))
+        return [row_to_speaker_merge(r) for r in rows]
+
+    def _absorb_speaker(self, sid: str, source: str, target: str, total_ms: int) -> None:
+        """Move the segments and ``total_ms`` of ``source`` to ``target`` and drop its row."""
+        self.conn.execute(
+            """UPDATE segments SET merged_from = COALESCE(merged_from, speaker), speaker = ?
+               WHERE session_id = ? AND speaker = ?""",
+            (target, sid, source),
+        )
+        self.conn.execute(
+            "UPDATE speakers SET total_ms = total_ms + ? WHERE session_id = ? AND label = ?", (total_ms, sid, target)
+        )
+        self.conn.execute("DELETE FROM speakers WHERE session_id = ? AND label = ?", (sid, source))
+
+    def merge_speakers(self, sid: str, source: str, target: str) -> Speaker:
+        """Make ``source`` the same person as ``target`` and return the remaining ``target``.
+
+        The target keeps its name; without one it takes the source's. Speakers merged into ``source``
+        earlier follow it. Raises LookupError if either speaker does not exist (any more) and ValueError
+        if both are the same.
+        """
+        if source == target:
+            raise ValueError("a speaker cannot be merged into itself")
+        with self.transaction():
+            src = self._get_speaker(sid, source)
+            dst = self._get_speaker(sid, target)
+            earlier = [m for m in self.list_speaker_merges(sid) if m.into_label == source]
+            own_total = max(0, src.total_ms - sum(m.total_ms for m in earlier))
+            # A name the source had only taken over belongs to the speaker it came from: that one passes it on.
+            lender = next((m.label for m in earlier if m.name_moved and m.display_name == src.display_name), None)
+            own_name = None if lender else src.display_name
+            taken = bool(src.display_name) and not dst.display_name
+
+            self.conn.execute(
+                "UPDATE speaker_merges SET into_label = ?, name_moved = 0 WHERE session_id = ? AND into_label = ?",
+                (target, sid, source),
+            )
+            # Leftovers of the two themselves (entries without effect) would come back to life in reapply.
+            self.conn.execute(
+                "DELETE FROM speaker_merges WHERE session_id = ? AND label IN (?, ?)", (sid, source, target)
+            )
+            self.conn.execute(
+                """INSERT INTO speaker_merges (session_id, label, into_label, display_name, total_ms, created_at)
+                   VALUES (?,?,?,?,?,?)""",
+                (sid, source, target, own_name, own_total, now_iso()),
+            )
+            if taken:
+                self.conn.execute(
+                    "UPDATE speakers SET display_name = ? WHERE session_id = ? AND label = ?",
+                    (src.display_name, sid, target),
+                )
+                self.conn.execute(
+                    "UPDATE speaker_merges SET name_moved = (label = ?) WHERE session_id = ? AND into_label = ?",
+                    (lender or source, sid, target),
+                )
+            self._absorb_speaker(sid, source, target, src.total_ms)
+            return self._get_speaker(sid, target)
+
+    def unmerge_speaker(self, sid: str, label: str) -> Speaker:
+        """Undo the merge of ``label`` and return the restored speaker. Others merged into the same speaker
+        stay there. Raises LookupError if ``label`` is not merged into an existing speaker."""
+        with self.transaction():
+            merge = next((m for m in self.list_speaker_merges(sid) if m.label == label), None)
+            if merge is None or any(s.label == label for s in self.list_speakers(sid)):
+                raise LookupError(f"speaker is not merged: {sid} {label}")
+            target = self._get_speaker(sid, merge.into_label)
+            name = target.display_name
+            if merge.name_moved and name == merge.display_name:  # not renamed since
+                name = None
+            self.conn.execute(
+                "UPDATE speakers SET display_name = ?, total_ms = ? WHERE session_id = ? AND label = ?",
+                (name, max(0, target.total_ms - merge.total_ms), sid, target.label),
+            )
+            self.conn.execute(
+                "INSERT INTO speakers (session_id, label, display_name, total_ms) VALUES (?,?,?,?)",
+                (sid, label, merge.display_name, merge.total_ms),
+            )
+            self.conn.execute(
+                """UPDATE segments SET speaker = merged_from, merged_from = NULL
+                   WHERE session_id = ? AND merged_from = ?""",
+                (sid, label),
+            )
+            self.conn.execute("DELETE FROM speaker_merges WHERE session_id = ? AND label = ?", (sid, label))
+            return self._get_speaker(sid, label)
+
+    def reapply_speaker_merges(self, sid: str) -> None:
+        """Apply the recorded merges to segments and speakers that ``assign`` has just rebuilt (in the same
+        transaction). Names stay as they are; entries with a missing speaker are kept without effect."""
+        with self.transaction():
+            totals = {s.label: s.total_ms for s in self.list_speakers(sid)}
+            for m in self.list_speaker_merges(sid):
+                if m.label in totals and m.into_label in totals:
+                    self._absorb_speaker(sid, m.label, m.into_label, totals[m.label])
+                    self.conn.execute(
+                        "UPDATE speaker_merges SET total_ms = ? WHERE session_id = ? AND label = ?",
+                        (totals[m.label], sid, m.label),
+                    )
+
+    def clear_speaker_merges(self, sid: str) -> None:
+        """Forget the merges: a new diarization result gives the labels other meanings. Call it in the
+        transaction that stores the new speakers."""
+        with self.transaction():
+            self.conn.execute("DELETE FROM speaker_merges WHERE session_id = ?", (sid,))
+            self.conn.execute(
+                "UPDATE segments SET merged_from = NULL WHERE session_id = ? AND merged_from IS NOT NULL", (sid,)
+            )
 
     # --- summaries ------------------------------------------------------------------------------
     def add_summary(
@@ -554,6 +901,17 @@ class Repository:
             "SELECT * FROM summaries WHERE session_id = ? ORDER BY version DESC LIMIT 1", (sid,)
         ).fetchone()
         return row_to_summary(row) if row else None
+
+    def latest_summaries(self, sids: Collection[str]) -> dict[str, Summary]:
+        """Latest summary version per session id, in one query. Sessions without a summary are left out."""
+        if not sids:
+            return {}
+        rows = self.conn.execute(  # the ids go in as one JSON parameter: no limit on their number
+            """SELECT m.* FROM summaries m WHERE m.session_id IN (SELECT value FROM json_each(?))
+                 AND m.version = (SELECT MAX(version) FROM summaries WHERE session_id = m.session_id)""",
+            (_dumps(list(sids)),),
+        )
+        return {r["session_id"]: row_to_summary(r) for r in rows}
 
     def list_summaries(self, sid: str) -> list[Summary]:
         """All versions, oldest (version 1) first."""

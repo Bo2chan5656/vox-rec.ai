@@ -151,6 +151,25 @@ def test_runner_json_removed_after_normal_run(cfg, repo, paths, steps, add_sessi
     assert not runner.runner_json_path(paths).exists()
 
 
+@pytest.mark.parametrize("force", [False, True])
+def test_runner_json_ignore_conditions(cfg, repo, paths, steps, add_session, sysstate, monkeypatch, force):
+    """Written from the start of the run (before any job) and kept while jobs come and go (design §20)."""
+    add_session()
+    seen = []
+    loop = runner._loop
+
+    def spy(*args, **kw):
+        seen.append(runner.read_runner_json(paths))
+        return loop(*args, **kw)
+
+    monkeypatch.setattr(runner, "_loop", spy)
+    steps.on_step = lambda ctx, step: seen.append(runner.read_runner_json(paths))
+    run_pending(cfg, ignore_conditions=force)
+    assert len(seen) == 1 + len(queue.STEP_ORDER)
+    assert seen[0]["session_id"] is None and seen[1]["session_id"]
+    assert all(info["ignore_conditions"] is force for info in seen)
+
+
 # --- request_stop without a live runner -----------------------------------------------------------
 
 

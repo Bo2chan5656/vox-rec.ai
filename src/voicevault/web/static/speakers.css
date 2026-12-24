@@ -1,0 +1,47 @@
+/* Speakers of a recording: rename, merge by drag and drop, merged list (design §21). Tokens come from style.css. */
+
+#speakers-help { margin: 0 0 6px; }
+#speakers-help[hidden], #merge-hint[hidden], .merged[hidden] { display: none; }
+
+.speakers { gap: 6px 10px; }
+.speaker {
+  position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; max-width: 100%;
+  padding: 5px 7px; border: 1px solid var(--line); border-radius: 8px;
+}
+.speaker .speaker-form { flex: 1 1 auto; min-width: 0; }
+.speaker .speaker-form input { flex: 1 1 9em; width: 10em; min-width: 0; }
+.speaker .speaker-form .btn { flex: none; }
+
+.speaker-grip {
+  flex: none; padding: 4px 5px; border-radius: 6px; color: var(--muted); line-height: 1.2; cursor: grab;
+  user-select: none; -webkit-user-select: none; -webkit-user-drag: element;
+}
+.speaker-grip:hover { background: var(--line); color: var(--fg); }
+.speaker-grip:active { cursor: grabbing; }
+
+.speaker-merge { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
+.speaker-merge select { padding: 3px 6px; font-size: .8rem; max-width: 11em; }
+.speaker-merge .btn { max-width: 16em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* while dragging */
+.speaker.is-source { opacity: .45; }
+.speaker.is-target { border-color: var(--accent); outline: 2px solid var(--accent); }
+.speaker-drop {
+  position: absolute; inset: 0; display: grid; place-items: center; padding: 0 8px; border-radius: 7px; pointer-events: none;
+  background: color-mix(in srgb, var(--accent) 16%, var(--card)); color: var(--fg); font-weight: 700; font-size: .9rem;
+}
+.speaker-drop span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.speakers[aria-busy="true"] .speaker-grip { cursor: progress; }
+
+/* merged speakers */
+.merged { margin: 0 0 10px; font-size: .88rem; }
+.merged h3 { margin: 0 0 4px; font-size: .85rem; font-weight: 600; color: var(--muted); }
+.merged ul { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px 18px; }
+.merged li { overflow-wrap: anywhere; min-width: 0; }
+.merged .btn { margin-left: 4px; }
+#merge-hint { margin: 0 0 10px; }
+
+@media (max-width: 640px) {
+  .speaker { flex: 1 1 100%; }
+  .speaker .speaker-form { flex: 1 1 calc(100% - 40px); } /* beside the handle; the select goes below */
+}

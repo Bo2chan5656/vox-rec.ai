@@ -1,10 +1,12 @@
 {% extends "base.html" %}
 {% set nav = "sessions" %}
 {% block title %}録音一覧 - VoiceVault{% endblock %}
+{% block head %}<link rel="stylesheet" href="{{ asset('library.css') }}">{% endblock %}
 {% block content %}
+{% include "_queue.html" %}
 <section class="card">
   <h2>音声ファイルを取り込む</h2>
-  <form id="upload-form" class="upload" autocomplete="off">
+  <form id="upload-form" class="upload{% if total %} upload-compact{% endif %}" autocomplete="off">
     <label id="dropzone" class="dropzone" for="file-input">
       <strong>ここに音声ファイルをドロップ</strong>
       <span>または クリックして選択（wav・m4a・mp3 など。複数可）</span>
@@ -25,6 +27,12 @@
           {% for t in templates | default([]) %}<option value="{{ t.name }}"{% if t.name == (default_template | default('')) %} selected{% endif %}>{{ t.title }}</option>{% endfor %}
         </select>
       </label>
+      <label>カテゴリ
+        <select id="upload-category" name="category">
+          <option value="">未分類</option>
+          {% for c in categories %}<option value="{{ c.id }}"{% if query.category == c.id %} selected{% endif %}>{{ c.name }}</option>{% endfor %}
+        </select>
+      </label>
       <label>処理場所
         <select id="upload-location" name="location">
           {% for o in location_options | default([{'value': 'default', 'label': '既定（設定に従う）'}]) %}<option value="{{ o.value }}"{% if o.value == (default_location | default('default')) %} selected{% endif %}>{{ o.label }}</option>{% endfor %}
@@ -41,32 +49,139 @@
   </form>
 </section>
 
-<section class="card" id="session-list-card">
-  <h2>録音一覧</h2>
-  <div id="session-list">
-  {% if sessions %}
-  <table class="sessions">
-    <thead>
-      <tr><th>日時</th><th>長さ</th><th>状態</th><th>タイトル</th><th>入力</th><th>外部送信</th></tr>
-    </thead>
-    <tbody>
-    {% for s in sessions %}
-      <tr data-status="{{ s.status }}">
-        <td data-label="日時">{{ s.started_at | datetime }}</td>
-        <td data-label="長さ">{{ s.duration_ms | duration }}</td>
-        <td data-label="状態"><span class="badge st-{{ s.status }}">{{ s.status_label }}</span></td>
-        <td data-label="タイトル" class="col-title"><a href="/sessions/{{ s.id }}">{{ s.title_display }}</a></td>
-        <td data-label="入力">{{ s.input_label }}</td>
-        <td data-label="外部送信"><span class="badge ext-{{ s.external_scope }}">{{ s.external_label }}</span></td>
-      </tr>
-    {% endfor %}
-    </tbody>
-  </table>
-  {% if sessions | length >= limit %}<p class="muted">新しい順に {{ limit }} 件まで表示しています。</p>{% endif %}
-  {% else %}
+<section class="card" id="session-list-card" aria-labelledby="library-title">
+  <h2 id="library-title">過去の要約</h2>
+
+  <div id="library-chips">
+    <nav class="cat-chips" aria-label="カテゴリで絞り込み">
+      {% for chip in chips %}
+      <a class="cat-chip{% if chip.color is not none %} cat-{{ chip.color }}{% endif %}" href="{{ chip.url }}" data-category="{{ chip.value }}"{% if chip.current %} aria-current="true"{% endif %}>{% if chip.color is not none %}<span class="cat-dot" aria-hidden="true"></span>{% endif %}<span class="cat-name">{{ chip.name }}</span> <span class="cat-count">{{ chip.count }}</span></a>
+      {% endfor %}
+    </nav>
+  </div>
+
+  <div id="category-hint">
+    {% if not categories %}
+    <p class="muted small">カテゴリを作ると録音を分類できます。<button type="button" class="btn small-btn" data-role="open-manager">カテゴリを作る</button></p>
+    {% endif %}
+  </div>
+
+  <details id="category-manager" class="cat-manager">
+    <summary>カテゴリを編集</summary>
+    <div id="category-list">
+      {% if categories %}
+      <ul class="cat-edit-list">
+        {% for c in categories %}
+        <li class="cat-edit cat-{{ c.color }}" data-cat-id="{{ c.id }}" data-name="{{ c.name }}" data-count="{{ c.count }}">
+          <span class="cat-dot" aria-hidden="true"></span>
+          <form class="cat-rename" autocomplete="off">
+            <input type="text" name="name" data-role="name" value="{{ c.name }}" maxlength="40" required aria-label="「{{ c.name }}」の名前">
+            <button type="submit" class="btn small-btn" data-role="save" aria-label="「{{ c.name }}」の名前を保存">名前を保存</button>
+          </form>
+          <select data-role="color" aria-label="「{{ c.name }}」の色">
+            {% for label in color_names %}<option value="{{ loop.index0 }}"{% if loop.index0 == c.color %} selected{% endif %}>{{ label }}</option>{% endfor %}
+          </select>
+          <span class="cat-moves">
+            <button type="button" class="btn small-btn" data-role="up" aria-label="「{{ c.name }}」を上へ移動"{% if loop.first %} disabled{% endif %}>↑</button>
+            <button type="button" class="btn small-btn" data-role="down" aria-label="「{{ c.name }}」を下へ移動"{% if loop.last %} disabled{% endif %}>↓</button>
+          </span>
+          <button type="button" class="btn small-btn btn-danger" data-role="delete" aria-label="「{{ c.name }}」を削除">削除</button>
+        </li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+    </div>
+    <form id="category-add" class="cat-add" autocomplete="off">
+      <input type="text" name="name" maxlength="40" required placeholder="新しいカテゴリの名前" aria-label="新しいカテゴリの名前">
+      <select name="color" aria-label="新しいカテゴリの色">
+        <option value="">色は自動</option>
+        {% for label in color_names %}<option value="{{ loop.index0 }}">{{ label }}</option>{% endfor %}
+      </select>
+      <button type="submit" class="btn small-btn">追加</button>
+    </form>
+  </details>
+
+  <form id="library-filter" class="library-filter" method="get" action="/" autocomplete="off">
+    <input type="hidden" name="category" value="{{ query.category_param }}"{% if query.category is none %} disabled{% endif %}>
+    <label>状態
+      <select name="status">
+        {% for value, label in status_options %}<option value="{{ value }}"{% if value == query.status %} selected{% endif %}>{{ label }}</option>{% endfor %}
+      </select>
+    </label>
+    <label>並び順
+      <select name="sort">
+        {% for value, label in sort_options %}<option value="{{ value }}"{% if value == query.sort %} selected{% endif %}>{{ label }}</option>{% endfor %}
+      </select>
+    </label>
+    <label class="library-search">検索
+      <input type="search" name="q" value="{{ query.q }}" maxlength="100" placeholder="タイトル・要約を検索">
+    </label>
+    <noscript><button type="submit" class="btn">適用</button></noscript>
+  </form>
+
+  <div id="library-summary">
+    <p class="library-count small muted" data-total="{{ total }}" data-category="{{ query.category_param }}" data-status="{{ query.status }}" data-sort="{{ query.sort }}">
+      <span role="status">{{ total }} 件中 {{ matched }} 件</span>
+      {% if query.filtered %}<a class="library-clear" href="{{ clear_url }}">絞り込みを解除</a>{% endif %}
+    </p>
+  </div>
+
+  <div id="session-list" tabindex="-1">
+  {% macro session_row(s) %}
+    <tr data-sid="{{ s.id }}" data-status="{{ s.status }}" data-category="{{ s.category_id if s.category_id is not none else 'none' }}">
+      <td data-label="日時" class="col-date">{{ s.started_at | datetime }}</td>
+      <td data-label="長さ">{{ s.duration_ms | duration }}</td>
+      <td data-label="状態"><span class="badge st-{{ s.status_code }}">{{ s.status_label }}</span></td>
+      <td data-label="タイトル" class="col-title">
+        <div class="title-cell">
+          <a href="/sessions/{{ s.id }}">{{ s.title_display }}</a>
+          {% if s.excerpt %}<p class="excerpt muted small">{{ s.excerpt }}</p>{% elif s.excerpt is none %}<p class="excerpt muted small">要約はまだありません</p>{% endif %}
+        </div>
+      </td>
+      <td data-label="カテゴリ">
+        <span class="cat-cell{% if s.category %} cat-{{ s.category.color }}{% endif %}">
+          <span class="cat-dot" aria-hidden="true"></span>
+          <select class="row-category" data-sid="{{ s.id }}" aria-label="「{{ s.title_display }}」のカテゴリ">
+            <option value=""{% if not s.category %} selected{% endif %}>未分類</option>
+            {% for c in categories %}<option value="{{ c.id }}" data-color="{{ c.color }}"{% if c.id == s.category_id %} selected{% endif %}>{{ c.name }}</option>{% endfor %}
+          </select>
+        </span>
+      </td>
+      <td data-label="入力">{{ s.input_label }}</td>
+      <td data-label="外部送信"><span class="badge ext-{{ s.external_scope }}">{{ s.external_label }}</span></td>
+    </tr>
+  {% endmacro %}
+  {% if not total %}
   <p class="muted empty">まだ録音がありません。録音を開始するか、音声ファイルを取り込んでください。</p>
+  {% elif not rows %}
+  <p class="muted empty">条件に合う録音はありません。<a class="library-clear" href="{{ clear_url }}">絞り込みを解除</a></p>
+  {% else %}
+  <table class="sessions library">
+    <thead>
+      <tr><th>日時</th><th>長さ</th><th>状態</th><th>タイトル</th><th>カテゴリ</th><th>入力</th><th>外部送信</th></tr>
+    </thead>
+    {% if groups %}
+    {% for g in groups %}
+    <tbody>
+      <tr class="group-row">
+        <th colspan="7" scope="colgroup">
+          <span class="cat-label{% if g.category %} cat-{{ g.category.color }}{% endif %}">{% if g.category %}<span class="cat-dot" aria-hidden="true"></span>{{ g.category.name }}{% else %}未分類{% endif %}</span>
+          <span class="cat-count">{{ g.count }} 件</span>
+        </th>
+      </tr>
+      {% for s in g.rows %}{{ session_row(s) }}{% endfor %}
+    </tbody>
+    {% endfor %}
+    {% else %}
+    <tbody>
+      {% for s in rows %}{{ session_row(s) }}{% endfor %}
+    </tbody>
+    {% endif %}
+  </table>
+  {% if truncated %}<p class="muted">{{ matched }} 件のうち、並び順の先頭から {{ limit }} 件まで表示しています。検索や絞り込みで対象を減らせます。</p>{% endif %}
   {% endif %}
   </div>
 </section>
 {% endblock %}
-{% block scripts %}<script src="{{ asset('index.js') }}" defer></script>{% endblock %}
+{% block scripts %}<script src="{{ asset('queue.js') }}" defer></script>
+<script src="{{ asset('index.js') }}" defer></script>{% endblock %}

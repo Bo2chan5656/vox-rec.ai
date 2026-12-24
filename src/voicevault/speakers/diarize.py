@@ -89,7 +89,9 @@ def run(ctx: StepContext) -> None:
         )
     turns = normalize_turns(turns)
     write_diarization(work / DIARIZATION_FILE, name, turns)
-    ctx.repo.upsert_speakers(sid, speaker_totals(turns))
+    with ctx.repo.transaction():
+        ctx.repo.clear_speaker_merges(sid)  # the labels may mean other people now (design §21)
+        ctx.repo.upsert_speakers(sid, speaker_totals(turns))
     ctx.log.info(
         "diarize: session %s, pipeline %s, %d turns, %d speakers", sid, name, len(turns), len(speaker_labels(turns))
     )

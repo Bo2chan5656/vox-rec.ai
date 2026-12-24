@@ -1,13 +1,19 @@
 "use strict";
-/* Session detail: audio seek (UI-02), speaker rename (UI-04), edit form (UI-03), actions, cut (UI-07),
-   job polling. */
+/* Session detail: audio seek (UI-02), edit form (UI-03), actions, cut (UI-07), job polling. Speakers (UI-04)
+   are in speakers.js. */
 (function () {
   const { $, api, toast } = window.VV;
+  const { clock, fmtSeconds, setText } = window.VV.queue;
   const root = $("#session");
   const sid = root.dataset.sid;
   const offsetMs = parseInt(root.dataset.offsetMs || "0", 10);
   const player = $("#player");
   const base = "/api/sessions/" + encodeURIComponent(sid);
+
+  /* The queue may have changed: have the header (and this page's queue line) read it again now. */
+  function queueChanged() {
+    document.dispatchEvent(new CustomEvent("vv:queue-refresh"));
+  }
 
   async function run(promise, okMessage) {
     try {
@@ -139,45 +145,6 @@
     });
   }
 
-  /* ---------------------------------------------------------------- speakers */
-  /* After a rename, re-fetch the shown summary so its names (and the copy data) follow without a reload. */
-  async function refreshSummary() {
-    const body = $("#summary-body");
-    const version = body && body.dataset.summaryVersion;
-    if (!version) return;
-    try {
-      const d = await api("GET", base + "/summaries/" + encodeURIComponent(version));
-      if (!d || typeof d.html !== "string" || typeof d.copy_markdown !== "string" || typeof d.copy_html !== "string") {
-        return; // older server: leave the summary as it is
-      }
-      body.innerHTML = d.html;
-      const copyData = $("#summary-copy-data");
-      if (copyData) copyData.textContent = JSON.stringify({ markdown: d.copy_markdown, html: d.copy_html });
-    } catch (err) {
-      console.warn("summary refresh failed", err);
-    }
-  }
-
-  document.querySelectorAll(".speaker-form").forEach((form) => {
-    form.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const label = form.dataset.label;
-      const name = form.elements.name.value.trim();
-      const data = await run(
-        api("PUT", base + "/speakers/" + encodeURIComponent(label), { name }),
-        "話者名を保存しました。"
-      );
-      if (!data) return;
-      const sp = data.speakers.find((x) => x.label === label);
-      if (!sp) return;
-      document.querySelectorAll('.spk[data-label="' + CSS.escape(label) + '"]').forEach((n) => {
-        n.textContent = sp.name;
-      });
-      form.elements.name.placeholder = sp.name;
-      await refreshSummary();
-    });
-  });
-
   /* ---------------------------------------------------------------- edit form */
   const edit = $("#edit-form");
   function syncSpeakerInputs() {
@@ -200,6 +167,7 @@
   }
 
   const intOrNull = (v) => (v === "" || v === undefined ? null : parseInt(v, 10));
+  let savedCategory = edit.elements.category_id.value;
   edit.addEventListener("submit", async (e) => {
     e.preventDefault();
     const f = edit.elements;
@@ -214,8 +182,12 @@
       locations: locationsFor(f.location.value),
       allow_external: f.allow_external.checked,
     };
+    // Only when changed here: the home page may have set another category since this page was loaded.
+    const category = f.category_id.value;
+    if (category !== savedCategory) body.category_id = intOrNull(category);
     const data = await run(api("PATCH", base, body));
     if (data) {
+      savedCategory = category;
       $("#session-title").textContent = data.session.title_display;
       document.title = data.session.title_display + " - VoiceVault";
       const saved = (data.session && data.session.template) || body.template;
@@ -294,31 +266,49 @@
   async function startAction(location, path, body, message, confirmText) {
     if (location === "colab" && !window.confirm(confirmText)) return;
     if (location) body.location = location;
-    const data = await run(api("POST", base + path, body), message);
+    const data = await run(api("POST", base + path, body));
     if (!data) return;
     root.dataset.active = "true";
-    if (location) await refreshLocations();
+    reloadWhenDone = true;
     showStop(true);
+    queueChanged();
+    let state = null;
+    try {
+      state = await api("GET", base + "/jobs");
+      applyJobs(state);
+    } catch (e) {
+      /* registered all the same; the polling below catches up */
+    }
+    toast(message + nextLabel(state && state.queue) + "。");
+    if (location) await refreshLocations();
     pollJobs();
+  }
+
+  /* What happens next to a recording that was just queued, for the toast. */
+  function nextLabel(item) {
+    if (!item) return "";
+    if (item.state === "running") return "（処理を始めました）";
+    const why = item.blocked ? "：" + item.reason_label : "";
+    return "（待ち " + item.position + " 番目" + why + "）";
   }
   $("#reprocess-form").addEventListener("submit", (e) => {
     e.preventDefault();
-    action(e.target, "/reprocess", { from_step: e.target.elements.from_step.value }, "再処理を登録しました。", CONFIRM_AUDIO);
+    action(e.target, "/reprocess", { from_step: e.target.elements.from_step.value }, "再処理を登録しました", CONFIRM_AUDIO);
   });
   $("#diarize-form").addEventListener("submit", (e) => {
     e.preventDefault();
-    action(e.target, "/diarize", {}, "話者分離を登録しました。", CONFIRM_AUDIO);
+    action(e.target, "/diarize", {}, "話者分離を登録しました", CONFIRM_AUDIO);
   });
   $("#summarize-form").addEventListener("submit", (e) => {
     e.preventDefault();
-    action(e.target, "/summarize", { template: e.target.elements.template.value }, "再要約を登録しました。", CONFIRM_TEXT);
+    action(e.target, "/summarize", { template: e.target.elements.template.value }, "再要約を登録しました", CONFIRM_TEXT);
   });
   const resummarizeBtn = $("#resummarize-btn");
   if (resummarizeBtn) {
     resummarizeBtn.addEventListener("click", async () => {
       resummarizeBtn.disabled = true;
       try {
-        await startAction("", "/summarize", { template: currentTemplate }, "再要約を登録しました。", CONFIRM_TEXT);
+        await startAction("", "/summarize", { template: currentTemplate }, "再要約を登録しました", CONFIRM_TEXT);
       } finally {
         resummarizeBtn.disabled = false;
       }
@@ -338,7 +328,9 @@
       if (!data) return;
       toast(data.message);
       root.dataset.active = "false"; // show the result here instead of reloading the page
+      reloadWhenDone = false;
       applyJobs(data);
+      queueChanged();
       if (data.active) pollJobs();
     } finally {
       stopBtn.disabled = false;
@@ -366,43 +358,73 @@
   let pollTimer = null;
   let polling = false;
 
-  function renderJobs(jobs) {
-    jobsList.replaceChildren();
-    jobs.forEach((j) => {
-      const li = document.createElement("li");
-      li.dataset.step = j.step;
-      li.dataset.state = j.state;
-      const name = document.createElement("span");
-      name.className = "job-name";
-      name.textContent = j.step_label;
-      const badge = document.createElement("span");
-      badge.className = "badge js-" + j.state;
-      badge.textContent = j.state_label;
-      const bar = document.createElement("progress");
-      bar.max = 100;
-      bar.value = Math.round((j.progress || 0) * 100);
-      bar.hidden = j.state !== "running";
-      const err = document.createElement("span");
-      err.className = "job-error";
-      err.textContent = j.error || "";
-      const loc = document.createElement("span");
-      loc.className = "job-loc muted small";
-      loc.title = "処理場所";
-      loc.textContent = j.location_label || "";
-      li.append(name, badge, loc, bar, err);
-      jobsList.append(li);
-    });
+  // The page is loaded again when new results are ready. Only rewriting the export changes nothing here.
+  let reloadWhenDone = root.dataset.active === "true" && root.dataset.queueKind !== "refresh";
+
+  function makeJob(step) {
+    const li = document.createElement("li");
+    li.dataset.step = step;
+    const span = (className) => {
+      const s = document.createElement("span");
+      s.className = className;
+      return s;
+    };
+    const loc = span("job-loc muted small");
+    loc.title = "処理場所";
+    const bar = document.createElement("progress");
+    bar.max = 100;
+    li.append(span("job-name"), span("badge"), loc, bar, span("job-time muted small"), span("job-error"));
+    return li;
+  }
+
+  /* ``interrupted``: a "running" row left by a runner that is gone; nothing works on it. */
+  function updateJob(li, j, interrupted) {
+    const broken = interrupted && j.state === "running";
+    const running = j.state === "running" && !broken;
+    li.dataset.state = j.state;
+    setText($(".job-name", li), j.step_label);
+    const badge = $(".badge", li);
+    badge.className = "badge js-" + (broken ? "interrupted" : j.state);
+    setText(badge, broken ? "中断" : j.state_label);
+    setText($(".job-loc", li), j.location_label || "");
+    const bar = $("progress", li);
+    bar.value = Math.round((j.progress || 0) * 100);
+    bar.hidden = !running;
+    const time = $(".job-time", li);
+    clock(time, running ? j.elapsed_s : null, "経過 ");
+    if (j.state === "done" && typeof j.elapsed_s === "number") setText(time, "所要 " + fmtSeconds(j.elapsed_s));
+    setText($(".job-error", li), j.error || "");
+  }
+
+  function renderJobs(jobs, interrupted) {
+    const items = Array.from(jobsList.children);
+    if (items.map((li) => li.dataset.step).join() !== jobs.map((j) => j.step).join()) {
+      jobsList.replaceChildren(...jobs.map((j) => makeJob(j.step)));
+    }
+    jobs.forEach((j, i) => updateJob(jobsList.children[i], j, interrupted));
     jobsList.hidden = jobs.length === 0;
     const empty = $("#jobs-empty");
     if (empty) empty.hidden = jobs.length > 0;
   }
 
-  /* Job list, status badge and the stop button from a /jobs (or /stop) response. */
+  /* 「再処理中（要約から）1/2：要約」 / 「待ち 2 番目：…」; hidden when the recording is not in the queue. */
+  function renderQueue(item) {
+    const line = $("#session-queue");
+    line.hidden = !item;
+    line.dataset.state = item ? item.state : "";
+    setText($("#session-queue-line"), item ? item.status_line : "");
+    clock($("#session-queue-time"), item ? item.elapsed_s : null, "経過 ");
+  }
+
+  /* Job list, queue line, status badge and the stop button from a /jobs (or /stop) response. */
   function applyJobs(data) {
-    renderJobs(data.jobs);
+    const item = data.queue || null;
+    if (data.active && item && item.kind !== "refresh") reloadWhenDone = true;
+    renderJobs(data.jobs, Boolean(item) && item.reason === "interrupted");
+    renderQueue(item);
     const status = $("#session-status");
-    status.textContent = data.status_label;
-    status.className = "badge st-" + data.status;
+    setText(status, data.display_label);
+    status.className = "badge st-" + data.display_status;
     showStop(Boolean(data.stoppable));
   }
 
@@ -417,7 +439,10 @@
       const wasActive = root.dataset.active === "true";
       root.dataset.active = data.active ? "true" : "false";
       if (data.active) again = true;
-      else if (wasActive) window.location.reload(); // new transcript / summary are ready
+      else if (wasActive) {
+        if (reloadWhenDone) window.location.reload(); // new transcript / summary are ready
+        else queueChanged();
+      }
     } catch (e) {
       again = true; // transient; keep trying while the page was active
       if (root.dataset.active !== "true") again = false;
@@ -428,6 +453,12 @@
   }
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && root.dataset.active === "true") pollJobs();
+  });
+  /* While this page does not poll: follow work that started elsewhere (a retry, another window, a rename). */
+  document.addEventListener("vv:queue", (e) => {
+    if (root.dataset.active === "true") return;
+    const listed = [e.detail.running, ...e.detail.waiting].some((i) => i && i.session_id === sid);
+    if (listed || !$("#session-queue").hidden) pollJobs();
   });
   if (root.dataset.active === "true") pollJobs();
 })();

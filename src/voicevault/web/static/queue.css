@@ -1,0 +1,74 @@
+/* Processing status: header indicator, home card and session page (design §20). Tokens come from style.css. */
+
+/* ---- badges ---- */
+.st-waiting { background: color-mix(in srgb, var(--muted) 18%, var(--card)); color: color-mix(in srgb, var(--muted) 60%, var(--fg)); }
+.js-interrupted { background: color-mix(in srgb, var(--warn) 18%, var(--card)); color: var(--warn); }
+
+/* ---- activity dot ---- */
+.activity-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
+.activity[data-state="running"] .activity-dot,
+.queue-now .activity-dot,
+.session-queue[data-state="running"] .activity-dot { animation: activity-pulse 1.6s ease-in-out infinite; }
+@keyframes activity-pulse { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) {
+  .activity .activity-dot, .queue-now .activity-dot, .session-queue .activity-dot { animation: none !important; }
+}
+
+/* ---- header indicator ---- */
+.activity {
+  display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px; border: 1px solid var(--line); border-radius: 999px;
+  background: var(--card); color: var(--fg); font-size: .82rem; font-weight: 600; text-decoration: none; white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.activity:hover { border-color: var(--accent); }
+.activity[data-state="running"] { border-color: var(--accent); color: var(--accent); }
+.activity[data-state="waiting"] .activity-dot { background: var(--warn); }
+.activity[data-state="error"] .activity-dot { background: var(--danger); }
+.activity[data-state="idle"], .activity[data-state="loading"] { color: var(--muted); font-weight: 400; }
+.activity[data-state="idle"] .activity-dot, .activity[data-state="loading"] .activity-dot { background: var(--line); }
+/* red header while recording: keep the pill on its own light ground */
+body.is-recording .activity { background: #fff; border-color: #fff; color: #1c1f24; }
+body.is-recording .activity[data-state="running"] .activity-dot { background: #2563eb; }
+body.is-recording .activity[data-state="waiting"] .activity-dot { background: #b54708; }
+body.is-recording .activity[data-state="idle"] .activity-dot,
+body.is-recording .activity[data-state="loading"] .activity-dot { background: #98a2b3; }
+body.is-recording .activity:focus-visible { outline-color: #fff; }
+
+/* ---- home card ---- */
+.queue-card { scroll-margin-top: 140px; display: grid; gap: 12px; }
+.queue-card > * { min-width: 0; }
+.queue-card [hidden] { display: none; }
+.queue-card p { margin: 0; }
+.queue-card h3 { font-size: .85rem; color: var(--muted); font-weight: 600; margin: 0 0 6px; }
+.queue-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; }
+.queue-head h2 { margin: 0; }
+.queue-head #queue-problems { margin-left: auto; color: var(--danger); }
+.queue-card[data-state="error"] #queue-line { color: var(--danger); }
+.queue-row { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; }
+.queue-name { font-weight: 600; overflow-wrap: anywhere; min-width: 0; }
+.queue-kind { font-weight: 500; }
+.queue-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 12px; }
+.queue-now progress { display: block; margin-top: 6px; }
+.queue-now #queue-now-item, .queue-now #queue-question { min-height: 1.6em; }
+.queue-card #queue-question { margin-top: 6px; }
+.queue-time { font-variant-numeric: tabular-nums; }
+.queue-list { list-style: none; margin: 0; padding: 0; }
+.queue-list li { display: flex; gap: 10px; align-items: baseline; padding: 7px 0; border-top: 1px solid var(--line); }
+.queue-list li:first-child { border-top: 0; padding-top: 0; }
+.queue-pos { flex: none; min-width: 1.6em; text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+.queue-body { flex: 1; min-width: 0; }
+.queue-reason { color: var(--muted); }
+.queue-list li[data-reason="power"] .queue-reason, .queue-list li[data-reason="idle"] .queue-reason,
+.queue-list li[data-reason="colab"] .queue-reason, .queue-list li[data-reason="interrupted"] .queue-reason { color: var(--warn); }
+.queue-list li[data-reason="retry"] .queue-reason { color: var(--danger); }
+.queue-detail { flex: 1 1 100%; overflow-wrap: anywhere; }
+.queue-card .notice { margin: 0; }
+.queue-actions { align-items: center; }
+
+/* ---- session page ---- */
+.session-queue { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; margin: 0 0 10px; font-weight: 600; }
+.session-queue[hidden] { display: none; }
+.session-queue a { font-weight: 400; }
+.session-queue[data-state="waiting"] .activity-dot { background: var(--warn); }
+.job-time { font-variant-numeric: tabular-nums; }
+.job-time:empty { display: none; }
