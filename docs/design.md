@@ -1177,3 +1177,258 @@ def summary_text(repo, summary) -> str                  # 今の名前にした�
 |---|---|---|
 | サーバー側 | `db.py`（マイグレーション v4）・`models.py`・`summarize/names.py`（新規）・`summarize/summarize.py`・`web/render.py`・`web/pages.py`・`web/api.py`・`export/markdown.py`・`qa/service.py`・`cli/summary.py`、テスト | Opus・high |
 | 画面側 | `session.html`・`static/session.js`（名前の保存後に要約とコピー用のデータを取り直す） | Sonnet・medium |
+
+## 19. ホームの「過去の要約」とカテゴリ（2026-12-24）
+
+ホームで過去の録音と要約を見渡せるようにし、カテゴリで分類・並べ替え・絞り込みができるようにする。
+
+**方針**
+
+- 1 つの録音が属するカテゴリは 1 つまで（なしは「未分類」）。複数付けられるタグにはしない（「カテゴリ順」の並びが一意に決まるようにするため）
+- 絞り込みと並べ替えはサーバー側（URL のクエリ）で行う。JS がなくても動き、`LIST_LIMIT` 件を超える録音も対象になる
+- 文字起こしの全文検索はしない（Phase 2）。`q` はタイトルと最新の要約だけを見る
+
+**保存するもの**（マイグレーション v5。§20 の列も同じ版に入れる）
+
+```sql
+CREATE TABLE categories (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+  color INTEGER NOT NULL DEFAULT 0,      -- 色の番号 0..7（CSS の .cat-0 〜 .cat-7）
+  position INTEGER NOT NULL,             -- 並び順（0 から）
+  created_at TEXT NOT NULL
+);
+ALTER TABLE sessions ADD COLUMN category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL;
+CREATE INDEX idx_sessions_category ON sessions(category_id);
+ALTER TABLE jobs ADD COLUMN queued_at TEXT;                      -- §20
+ALTER TABLE jobs ADD COLUMN rerun INTEGER NOT NULL DEFAULT 0;    -- §20
+```
+
+v5 にした DB は、それより前のコードでは開けない（`migrate` が「新しいバージョンです」で止める）。
+
+**基盤**（`models.py`・`db.py`）
+
+```python
+@dataclass
+class Category: id: int; name: str; color: int; position: int; created_at: str
+# Session.category_id: int | None = None（update_session で変更できる）
+CATEGORY_COLORS = 8; MAX_CATEGORY_NAME = 40        # models.py
+
+# Repository
+def list_categories(self) -> list[Category]                     # position, id 順
+def get_category(self, cid: int) -> Category | None
+def add_category(self, name: str, *, color: int | None = None) -> Category     # 末尾に追加。color 省略時は使用数の少ない番号（同数なら小さい方）
+def update_category(self, cid: int, *, name: str | None = None, color: int | None = None) -> Category   # なければ LookupError
+def delete_category(self, cid: int) -> int                      # 未分類に戻った録音の数。なければ LookupError。残りの position は詰める
+def reorder_categories(self, ids: list[int]) -> list[Category]  # ids が今のカテゴリの並べ替えでなければ ValueError
+def category_counts(self) -> dict[int | None, int]              # None は未分類。0 件のカテゴリも含める
+def search_sessions(self, *, category: int | Literal["none"] | None = None, statuses: Collection[SessionStatus] | None = None,
+                    text: str | None = None, sort: str = "new", limit: int | None = None, offset: int = 0) -> list[Session]
+def count_sessions(self, *, category=None, statuses=None, text=None) -> int
+def latest_summaries(self, sids: Collection[str]) -> dict[str, Summary]        # 1 回の問い合わせでまとめて取る
+SESSION_SORTS = ("new", "old", "category", "title", "long")     # db.py
+```
+
+- 名前は前後の空白を除き、連続する空白（全角も）を 1 つにする。空・40 文字超・同名（大文字小文字は区別しない）は `ValueError`（日本語のメッセージ。画面にそのまま出す）
+- `sort`：`new`（録音日時の新しい順）、`old`、`category`（カテゴリの position 順、未分類は最後。同じカテゴリの中は新しい順）、`title`（無題は最後、`COLLATE NOCASE`）、`long`（長い順、長さ不明は最後）。最後は必ず `started_at DESC, id DESC` で順序を決める。未知の値は `ValueError`
+- `text` は空白で区切った語の AND。それぞれ、タイトルか最新の版の要約の本文に含まれるもの（`LIKE`。`%`・`_`・`\` はエスケープ）
+
+**画面側のサーバー処理**（`web/library.py`、新規）
+
+- `LibraryQuery(category, status, q, sort)`。`parse_query(params, categories)` は不正な値・消えたカテゴリを黙って既定に戻す（古いブックマークでエラーにしない）。`q` は 100 文字まで
+- `status`：`""`（すべて）、`active`（処理中・待ち）、`done`、`failed`（失敗・停止）。`SessionStatus` だけで決める：`active` は `imported, preprocessing, transcribing, diarizing, summarizing, colab_waiting`
+- `query_url(query, **changes)`：既定値を省いた `/?…`。カテゴリのチップ・並べ替えのリンクに使う
+- `summary_excerpt(markdown, limit=140) -> str`：最新の要約の抜粋（プレーンテキスト）。`strip_summary_timestamps` を通し、見出しの行・表・コードブロックを除き、箇条書き・強調・リンクの記号を外して 1 行にする
+- 要約の抜粋にも今の話者名を使う（§18 の `summary_text`）。一覧は 5 秒ごとに取り直すので、抜粋は `(summary.id, 今の話者名)` をキーに、上限つきでメモリに持つ
+- `library_context(repo, cfg, query) -> dict`：`index.html` に渡す `rows`・`groups`（`sort=category` のときだけ、カテゴリごとの見出しと件数）・`categories`・`uncategorized`・`total`・`matched`・`query`
+
+**API**（`web/categories.py`、新規。書き込みはほかと同じヘッダーの確認つき）
+
+| メソッド | 内容 |
+|---|---|
+| `GET /api/categories` | `{"categories": [{"id","name","color","position","count"}], "uncategorized": n}` |
+| `POST /api/categories` `{"name", "color"?}` | `{"category": {...}}`。名前の誤りは 400 |
+| `PATCH /api/categories/{id}` `{"name"?, "color"?}` | `{"category": {...}}`。なければ 404 |
+| `DELETE /api/categories/{id}` | `{"deleted": true, "uncategorized": <未分類に戻った数>}`。録音は消さない |
+| `PUT /api/categories/order` `{"ids": [...]}` | `{"categories": [...]}`。食い違いは 409（ほかの画面で変わった） |
+
+- `PATCH /api/sessions/{sid}` に `category_id`（`null` で未分類。ないカテゴリは 400）。`session_summary_dict` に `category_id`
+- `POST /api/upload` のフォームに `category`（省略・空は未分類）。取り込んだ録音すべてに付ける。ないカテゴリは 400（ファイルを保存する前に調べる）
+- カテゴリの変更は処理中でもできる（ジョブに触らない）
+
+**画面**（`index.html`・`static/index.js`・`static/library.css`）
+
+- 上から、処理状況（§20）・取り込み・過去の要約。「過去の要約」は、カテゴリのチップ（すべて／各カテゴリ／未分類、件数つき）、状態・並び順・検索、一覧。一覧はタイトルの下に要約の抜粋、行の中にカテゴリの `<select>`
+- 「カテゴリを編集」（`<details>`）で、追加・名前の変更・色・上下の移動・削除
+- 5 秒ごとの取り直しは**今の URL のクエリつき**で行い、一覧の中の `<select>` を操作中（フォーカスあり）のときは差し替えない
+- 最後に使った絞り込み・並び順は `localStorage` に覚え、クエリなしで `/` を開いたときに使う（`q` は覚えない）
+
+## 20. 処理状況の表示（2026-12-24）
+
+「何が待っているのか」「なぜ待っているのか」「再処理が受け付けられたのか」「今どれを処理しているのか」が画面から分からない、という問題への対応。
+
+**何が分からなかったか**
+
+- 一覧には録音ごとの状態しかなく、待ち行列の順番も、待っている理由（電源・Colab・再試行）も出ない。電源の条件で止まっているときも「取り込み済」や「文字起こし中」のまま
+- `refresh_session_status` は「最初の pending の 1 つ前のステップ」の状態にするので、**待っているだけなのに「文字起こし中」と出る**
+- 再処理は、初めての処理と区別がつかない
+- launchd を登録していないと、条件で止まった処理は次の登録まで動かない。それも画面から分からない
+
+**記録**：`jobs.queued_at`（登録した時刻）と `jobs.rerun`（やり直しなら 1）。`enqueue_session` が、新しく作る行と選んで戻す行に書く。`rerun` は、その録音のジョブのどれかが一度でも始まっていた（`pending`・`skipped` 以外の行か `rerun=1` の行がある）なら 1。`only`・`from_step`・既定のどれでも同じ規則。`Job.queued_at: str | None = None`、`Job.rerun: bool = False`
+
+**`jobs/overview.py`**（新規。DB と `runner.json` を読むだけ。Web に依存しない）
+
+```python
+@dataclass
+class QueueItem:
+    session_id: str; title: str                       # 表示用（無題は「（無題）」）
+    state: Literal["running", "waiting"]
+    kind: Literal["new", "rerun", "refresh"]          # refresh = 書き出しの更新だけ（話者名の変更など）
+    from_step: Step                                   # この回の最初のステップ
+    step: Step                                        # 今の（次の）ステップ
+    step_index: int; step_total: int                  # この回の中で何番目か（1 から）
+    location: str                                     # local | colab（resolve_location）
+    progress: float; started_at: str | None; queued_at: str | None
+    position: int | None                              # 待ちの順番（1 から）。running は None
+    reason: str | None                                # 待っている理由のコード
+    detail: str | None                                # 直前のエラーなど（reason が retry・colab のとき）
+    attempts: int
+@dataclass
+class QueueOverview:
+    runner_active: bool
+    running: QueueItem | None
+    waiting: list[QueueItem]                          # ランナーが拾う順
+    question: dict | None                             # {"session_id","title"} 質問に回答中のとき
+    questions_waiting: int
+    failed: int; stopped: int                         # 録音の数（SessionStatus）
+    can_start: bool                                   # 待ちがあり、ランナーが動いていない
+    blocked_by_condition: bool                        # 実行条件で待っているものがある
+    agent_installed: bool                             # launchd の run-once がある（plist の有無だけを見る）
+def queue_overview(cfg, repo, paths, *, condition=None) -> QueueOverview
+```
+
+- 「この回」＝ `queued_at` が最初の未完了ジョブの `queued_at` 以降で、`skipped` でないジョブ。`queued_at` がない（v5 より前の）ジョブは、`skipped` でない全ジョブ
+- running は、**生きているランナー**（`control.live_runner`）が処理中のものだけ。ランナーがいないのに `running` のまま残った行は、待ち（`interrupted`）として出す
+- waiting は `next_pending` と同じ条件・同じ順（`started_at`・`id`）。録音ごとに 1 件（次に実行するステップ）。running の録音は含めない。上限に達した失敗と cancelled は含めない
+- `reason`（上から先に当てはまるもの）：
+
+| コード | 条件 |
+|---|---|
+| `colab` | 次のジョブが `waiting_colab` |
+| `retry` | 次のジョブが再試行できる `failed` |
+| `interrupted` | ランナーがいないのに `running` |
+| `power`・`idle` | 次のジョブが Mac での重いステップ（`HEAVY_STEPS`）で、実行条件を満たしていない |
+| `queue` | ランナーが動いている（順番待ち） |
+| `not_started` | ランナーが動いていない |
+
+- 実行条件の確認は外部コマンド（`pmset`・`ioreg`）を使うので、`power`・`idle` を調べる必要があるときだけ行い、結果を 10 秒間使い回す（`condition` を渡せば差し替えられる）。ランナーが条件を無視して動いている（`runner.json` の `ignore_conditions`）ときは調べず、`power`・`idle` は出さない
+
+**ランナー**：`_RunnerStatus` に `ignore_conditions`（bool）を足す。`spawn_background_runner(config_path=None, *, force=False)`：`force` なら `--force` を付ける
+
+**API**（`web/queue_api.py`、新規）
+
+- `GET /api/queue`：`QueueOverview` に表示用の文字列を足したもの。各項目に `url`・`step_label`・`location_label`・`kind_label`（「新規」「再処理（要約から）」「書き出しの更新」）・`reason_label`・`elapsed_s`。全体に `summary_label`（ヘッダー用：「処理中 1・待ち 3」、何もなければ「処理なし」）と `hint`（待ちを進めるには何をすればよいか。なければ `null`）
+- `POST /api/queue/run` `{"force": bool = false}`：ランナーを 1 つ起動する。待ちがなければ 409。動いているランナーがあれば何もせず `{"started": false}`
+- `GET /api/sessions/{sid}/jobs`（と `/stop`）に `queue`（その録音の項目か `null`）。`job_dict` に `started_at`・`finished_at`・`rerun`
+- 自動でランナーを起動することはしない（§14：止めたあとに、ほかの録音のランナーを勝手に起動し直さない）
+
+**画面**
+
+- すべてのページのヘッダーに、処理状況の小さな表示（`_activity.html`・`static/activity.js`）。`/api/queue` を、動きがあるときは 3 秒、ないときは 10 秒ごとに取り、`document` に `vv:queue` イベント（`detail` に応答）を流す。押すと `/#queue-card` へ
+- ホームの先頭に「処理状況」（`_queue.html`・`static/queue.js`）：今の処理（録音・種類・ステップ n/m・進み具合・経過時間・処理場所）、待ち（順番・種類・次のステップ・理由）、失敗・停止の件数（一覧の絞り込みへのリンク）、`can_start` のときの「今すぐ処理する」（実行条件で止まっているときは「条件を待たずに今すぐ処理する」＝ `force`）
+- 録音の画面の「処理状況」に、この録音が今どうなっているか（「待ち 2 番目：電源につながっていません」「再処理中（要約から）1/2」）。ステップごとの経過時間・かかった時間
+- 待っているだけの録音の状態バッジは、一覧・録音の画面とも「待機中」と出す（`display_status(session, item)`。DB の `sessions.status` は変えない）
+
+**実装メモ（§19・§20、実装後の差分）**
+
+- `QueueItem` に `blocked`（実行条件で止まっている。`reason` が `retry` でも立つ）と `recorded_at`（無題の録音を見分けるための日時）を足した。`blocked_by_condition` は `blocked` の項目があるか
+- 次に拾うジョブの条件は `jobs/queue.py` の 1 つの SQL（`_runnable_sql`）にまとめ、`next_pending` と `runnable_jobs()` が使う
+- 実行中の項目の `location` は、実際に処理している場所（Colab から Mac に切り替えたときは設定と違う）
+- 取得に失敗したときは `vv:queue-error` イベントを流す（`vv:queue` の `detail` は必ず正しい応答）
+- 「自動では始まりません」の案内は、登録から 10 秒は出さない（起動中のランナーを待つ）。止まっているものとそうでないものが両方待っているときは、開始のボタンを 2 つ出す
+- 録音の画面は、書き出しの更新だけのときは読み込み直さない（入力途中の話者名を失わないように）。死んだランナーが残した `running` のステップは「中断」と出す
+- 要約の抜粋のキャッシュは、id ではなく本文と話者名をキーにする（SQLite は削除した行の id を使い回すことがある）
+- 「絞り込みを解除」は並び順を残す。録音の編集フォームは、そこで変えたときだけ `category_id` を送る（古い画面で保存しても、ホームで付けたカテゴリを戻さないように）
+
+## 21. 話者の統合（2026-12-24）
+
+話者分離が同じ人を別々の話者に分けてしまうことがある。録音の画面で、話者を別の話者にドラッグ＆ドロップで重ねると、同じ人として 1 つにまとめられるようにする。
+
+**名前の決め方**（重ねた話者＝ source、重ねられた側＝ target。残るのは target）
+
+| source の名前 | target の名前 | 統合後の名前 |
+|---|---|---|
+| なし | なし | なし（「話者N」） |
+| あり | なし | source の名前 |
+| なし | あり | target の名前 |
+| あり | あり | **target の名前** |
+
+**方針**
+
+- `work/diarization.json`（話者分離の結果）は書き換えない。統合は DB に記録し、間違えて重ねても元に戻せる（「分ける」）ようにする。元に戻せるので、重ねたときに確認は出さない
+- 文字起こしからの再処理でなく話者の割り当て（`assign`）だけをやり直したときは、統合を適用し直す。**話者分離（`diarize`）をやり直したら、統合の記録は消す**（ラベルの指す人が変わるため）
+- 名前のない話者の番号（「話者N」）は、今ある話者の並び順で振り直す（これまでの規則のまま）
+
+**保存するもの**（マイグレーション v6）
+
+```sql
+CREATE TABLE speaker_merges (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  label TEXT NOT NULL,                    -- 統合されて消えた話者（source）
+  into_label TEXT NOT NULL,               -- 今の統合先
+  display_name TEXT,                      -- 統合する前の source の名前
+  name_moved INTEGER NOT NULL DEFAULT 0,  -- target が source の名前を引き継いだら 1
+  total_ms INTEGER NOT NULL DEFAULT 0,    -- 統合する前の source の発話時間
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (session_id, label)
+);
+ALTER TABLE segments ADD COLUMN merged_from TEXT;   -- 統合する前のラベル（統合していなければ NULL）
+```
+
+**基盤**（`models.py`・`db.py`）
+
+```python
+@dataclass
+class SpeakerMerge: session_id: str; label: str; into_label: str; display_name: str | None; name_moved: bool; total_ms: int; created_at: str
+# Segment.merged_from: str | None = None
+
+# Repository
+def merge_speakers(self, sid: str, source: str, target: str) -> Speaker     # 残った target。どちらかがなければ LookupError、同じなら ValueError
+def unmerge_speaker(self, sid: str, label: str) -> Speaker                  # 戻った話者。統合されていなければ LookupError
+def list_speaker_merges(self, sid: str) -> list[SpeakerMerge]               # label 順
+def reapply_speaker_merges(self, sid: str) -> None                          # assign が作り直した segments・speakers に適用し直す
+def clear_speaker_merges(self, sid: str) -> None                            # diarize の結果を保存するとき
+```
+
+- `merge_speakers`：1 つのトランザクションで、source の segments を `merged_from = COALESCE(merged_from, speaker), speaker = target` に、source を統合先にしていた記録の `into_label` を target に、target の `total_ms` に source の分を足し、名前を上の表で決め、source の行を消して記録を残す
+- `unmerge_speaker`：`merged_from = label` の segments だけを戻す（A→B、B→C の後に B を分けると、A は C に残る）。`name_moved` で、target の名前が引き継いだときのままなら target の名前を消す。発話時間も戻す
+- `reapply_speaker_merges`：ラベルが両方ある記録だけを適用する。target の今の名前は変えない
+- `diarize` のステップ（Mac・Colab の両方）は、話者を保存するのと同じトランザクションで `clear_speaker_merges` を呼ぶ
+
+**要約の名前**（§18 の続き）：統合で消えたラベルは、統合先の今の名前とみなす。`names.current_speaker_names`（と、一覧用にまとめて読む `web/library.py` の `current_names_for`）が、統合で消えたラベルも `ラベル → 統合先の名前` として返す。「話者N」の番号は今ある話者だけで数える。`export/markdown.py` が要約に当てる名前も同じものを使う。これで、要約に「話者2」と書かれていても、統合先の名前で表示・コピー・書き出し・質問に使われる
+
+**API**（`web/api.py`）
+
+- `POST /api/sessions/{sid}/speakers/{label}/merge` `{"into": "<label>"}`、`DELETE /api/sessions/{sid}/speakers/{label}/merge`。応答はどちらも `{"speakers": [...], "merged": [{"label","name","into","into_name"}], "segment_speakers": [<seq 順のラベルか null>]}`
+- 話者が見つからなければ 404、自分自身には 400。**この録音の話者分離・割り当て（`diarize`・`assign`）が待っている・実行中のときは 409**（終わると統合が消える・上書きされるため）
+- 話者名の変更と同じく、書き出しを登録し直してランナーを起動する
+
+**画面**（録音の画面の「文字起こし」の話者の一覧）
+
+- 話者ごとにつまみ（⠿）。つまんで別の話者に重ねると統合する。重ねられる側を強調し、離す前に「『田中』に統合」と結果の名前を出す
+- ドラッグできない環境（キーボード・タッチ）のために、話者ごとに「統合先を選ぶ」の選択も置く
+- 統合した話者は一覧の下に「話者2 → 田中 ［分ける］」と残し、押すと戻る。結果はトーストで知らせる
+- ページは読み込み直さない（再生位置とスクロールを保つ）。話者の一覧・文字起こしの名前と色・要約（コピー用も）を応答で更新し、入力途中の名前は残す
+
+### 実装メモ（§21、実装後の差分）
+
+- `speaker_merges.total_ms` は、source 自身の発話時間だけを記録する（先に source へ統合していた話者の分は含めない）。分けたときに、その分だけを target から引く
+- 統合を重ねたとき（A→B、B→C）の名前は、もともとその名前を持っていた話者の記録に残る。どの順に分けても、名前は持ち主に戻る
+- 要約の名前の置き換え（§18）：以前の名前を複数のラベルが共有していても、今の名前がすべて同じなら置き換える。新しく作る要約の `speaker_names` には、統合で消えたラベルも入れる
+- 分けたときに「話者N」の番号がほかの話者と重なる場合、統合した話者の一覧では「元の話者N」と表示する
+- `GET /api/sessions/{sid}` も `merged` を返す
+- 話者分離をオフにしている間、統合の記録は残るが効かない（話者のラベルがないため）
+- つまみと「統合先を選ぶ」は `static/speakers.js` が加える（JavaScript が動かないときに、使えない操作を見せない）。選択は、選んだだけでは統合せず、横のボタンで確定する
+- 「内容から作り直すには再要約」の案内は、トーストでなく、統合した話者の一覧の下に出す
+- 名前を入力して保存していない話者を重ねると、その入力は失われる（ほかの話者の入力途中の名前は残る）
+- **通知**：書き出しの更新だけの実行（話者名の変更・統合・分ける）では「要約ができました」と通知しない。その実行で書き出し以外のステップが終わったか、初めての書き出しのときだけ通知する（`jobs/runner.py` の `_after_step`）

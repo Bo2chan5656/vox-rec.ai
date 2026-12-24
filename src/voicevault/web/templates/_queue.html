@@ -1,0 +1,44 @@
+{# Processing status card on the home page (design §20); filled by static/queue.js. #}
+<section class="card queue-card" id="queue-card" data-state="loading" aria-labelledby="queue-title">
+  <div class="queue-head">
+    <h2 id="queue-title">処理状況</h2>
+    <span id="queue-line" class="muted small">読み込んでいます…</span>
+    <a id="queue-problems" class="small" href="/?status=failed" hidden></a>
+  </div>
+  <noscript><p class="muted small">処理状況の表示には JavaScript が必要です。</p></noscript>
+
+  <div id="queue-now" class="queue-now" hidden>
+    <h3>今の処理</h3>
+    <p id="queue-now-item" class="queue-row">
+      <span class="activity-dot" aria-hidden="true"></span>
+      <a id="queue-now-title" class="queue-name"></a>
+      <span id="queue-now-date" class="muted small"></span>
+      <span id="queue-now-kind" class="badge queue-kind"></span>
+    </p>
+    <p id="queue-now-meta" class="queue-meta">
+      <span id="queue-now-step"></span>
+      <span id="queue-now-time" class="queue-time"></span>
+      <span id="queue-now-location" class="muted small" title="処理場所"></span>
+    </p>
+    <progress id="queue-now-progress" max="100" value="0" aria-label="今のステップの進み具合"></progress>
+    <p id="queue-question" class="queue-row" hidden>
+      <span class="activity-dot" aria-hidden="true"></span>
+      <a id="queue-question-title" class="queue-name"></a>
+      <span class="small">への質問に回答しています</span>
+    </p>
+  </div>
+
+  <div id="queue-waiting" class="queue-waiting" hidden>
+    <h3>待ち <span id="queue-count" class="muted"></span></h3>
+    <ol id="queue-list" class="queue-list"></ol>
+    <button type="button" id="queue-more" class="btn small-btn" aria-controls="queue-list" aria-expanded="false" hidden></button>
+    <p id="queue-questions" class="small" hidden></p>
+  </div>
+
+  <p id="queue-hint" class="notice small" hidden></p>
+  <div id="queue-actions" class="row queue-actions" hidden>
+    <button type="button" id="queue-start" class="btn btn-primary">今すぐ処理する</button>
+    <button type="button" id="queue-force" class="btn">条件を待たずに今すぐ処理する</button>
+    <span id="queue-starting" class="muted small" role="status"></span>
+  </div>
+</section>

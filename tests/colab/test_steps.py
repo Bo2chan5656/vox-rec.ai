@@ -146,6 +146,20 @@ def test_diarize_fake_reuses_the_uploaded_parts(preprocessed_session, colab_ctx,
     assert_progress(ctx2.progress_values)
 
 
+def test_diarize_clears_merged_speakers(preprocessed_session, colab_ctx, colab_vm, repo, monkeypatch):
+    s = preprocessed_session(12.0)
+    steps.diarize(colab_ctx(s, colab_vm))
+    repo.merge_speakers(s.id, "SPEAKER_00", "SPEAKER_01")
+    with monkeypatch.context() as m:  # same transaction: a failure keeps both
+        m.setattr(repo, "upsert_speakers", lambda *a: 1 / 0)
+        with pytest.raises(ZeroDivisionError):
+            steps.diarize(colab_ctx(s, colab_vm))
+    assert len(repo.list_speaker_merges(s.id)) == 1
+    steps.diarize(colab_ctx(s, colab_vm))
+    assert repo.list_speaker_merges(s.id) == []
+    assert [sp.label for sp in repo.list_speakers(s.id)] == ["SPEAKER_00", "SPEAKER_01"]
+
+
 def test_diarize_uses_session_speaker_count(preprocessed_session, colab_ctx, colab_vm, repo):
     s = preprocessed_session(12.0)
     repo.update_session(s.id, num_speakers=3)

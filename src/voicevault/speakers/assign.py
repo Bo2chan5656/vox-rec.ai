@@ -321,7 +321,8 @@ def run(ctx: StepContext) -> None:
     """asr.json (+ diarization.json when the session has diarization ON) -> DB segments/speakers.
 
     Idempotent: segments are replaced (seq renumbered 0..), speakers are upserted from the turns
-    (display names kept). Without diarization the speakers table is cleared.
+    (display names kept) and the user's merges are applied again. Without diarization the speakers
+    table is cleared.
     """
     sid = ctx.session.id
     work = ctx.work_dir()
@@ -344,6 +345,7 @@ def run(ctx: StepContext) -> None:
     with ctx.repo.transaction():
         ctx.repo.replace_segments(sid, result)
         ctx.repo.upsert_speakers(sid, speaker_totals(turns or []))
+        ctx.repo.reapply_speaker_merges(sid)  # speakers the user merged stay merged (design §21)
     ctx.log.info(
         "assign: session %s, %d asr segments -> %d segments, %d speakers",
         sid,

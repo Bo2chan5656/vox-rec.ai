@@ -180,6 +180,17 @@ def test_spawn_command(monkeypatch, tmp_path):
     assert len(calls) == 1
 
 
+def test_spawn_force(monkeypatch):
+    monkeypatch.delenv("VOICEVAULT_NO_SPAWN", raising=False)
+    calls = []
+    monkeypatch.setattr(spawn.subprocess, "Popen", lambda cmd, **kw: calls.append(cmd))
+    spawn.spawn_background_runner(force=True)
+    spawn.spawn_background_runner(None, force=False)
+    assert calls == [spawn.runner_command(True), spawn.runner_command()]
+    assert calls[0][1:] == ["-m", "voicevault", "run-once", "--no-ingest", "--force"]
+    assert "--force" not in calls[1]
+
+
 def test_timestamps_monotonic_enough():
     a = ids.parse_iso(ids.now_iso())
     assert abs(a - datetime.now().astimezone()) < timedelta(seconds=2)

@@ -18,7 +18,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from voicevault import __version__
 from voicevault.paths import Paths
-from voicevault.web import api, colab_usage, pages, qa_api, template_editor
+from voicevault.web import api, categories, colab_usage, pages, qa_api, queue_api, template_editor
 from voicevault.web.render import fmt_datetime, fmt_duration, fmt_timestamp
 from voicevault.web.security import SecurityMiddleware
 
@@ -77,8 +77,10 @@ def create_app(cfg: Config) -> FastAPI:
         )
 
     app.include_router(api.router)
+    app.include_router(categories.router)
     app.include_router(colab_usage.router)
     app.include_router(qa_api.router)
+    app.include_router(queue_api.router)
     app.include_router(template_editor.router)
     app.include_router(pages.router)
     app.mount("/static", RevalidatedStaticFiles(directory=str(STATIC_DIR)), name="static")

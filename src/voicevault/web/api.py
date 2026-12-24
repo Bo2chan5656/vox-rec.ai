@@ -7,24 +7,27 @@ import mimetypes
 import re
 import shutil
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
 from starlette.datastructures import UploadFile
 
 from voicevault.config import Config
+from voicevault.db import Repository
 from voicevault.export import markdown as export_markdown
 from voicevault.ingest import cut as ingest_cut
 from voicevault.ingest import upload as ingest_upload
 from voicevault.jobs import control
 from voicevault.jobs.locations import COLAB_STEPS, locations_for_choice
+from voicevault.jobs.overview import queue_overview
 from voicevault.jobs.queue import enqueue_session
 from voicevault.jobs.spawn import spawn_background_runner
-from voicevault.models import SessionStatus, Step
+from voicevault.models import JobState, SessionStatus, Step
 from voicevault.recorder import client as recorder_client
 from voicevault.summarize.names import summary_text
 from voicevault.web.deps import (
@@ -35,10 +38,14 @@ from voicevault.web.deps import (
     require_idle,
     require_session,
 )
+from voicevault.web.library import MAX_DB_ID
 from voicevault.web.render import (
+    display_status,
     job_dict,
     jobs_active,
     jobs_stoppable,
+    merged_speakers_list,
+    queue_item_dict,
     segment_dict,
     session_dict,
     session_summary_dict,
@@ -76,6 +83,7 @@ class SessionPatch(_Body):
     max_speakers: int | None = Field(default=None, ge=1, le=MAX_SPEAKERS)
     locations: dict[str, str] | None = None
     allow_external: bool | None = None
+    category_id: StrictInt | None = None  # null = 未分類
 
 
 class ReprocessBody(_Body):
@@ -96,6 +104,10 @@ class SpeakerBody(_Body):
     name: str = Field(max_length=100)
 
 
+class MergeBody(_Body):
+    into: str = Field(min_length=1, max_length=100)
+
+
 class CutBody(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
@@ -110,6 +122,22 @@ class AutoBody(_Body):
 
 class StartBody(_Body):
     device: str | None = Field(default=None, max_length=200)
+
+
+def _category_exists(repo, cid: int) -> bool:  # noqa: ANN001
+    return 0 < cid <= MAX_DB_ID and repo.get_category(cid) is not None
+
+
+def _form_category(request: Request, value: object) -> int | None:
+    """The ``category`` field of the upload form (empty/absent = 未分類); 400 for anything else unknown."""
+    text = value.strip() if isinstance(value, str) else ""
+    if not text:
+        return None
+    if re.fullmatch(r"[0-9]{1,19}", text):
+        with open_db(request) as repo:
+            if _category_exists(repo, int(text)):
+                return int(text)
+    raise HTTPException(400, "カテゴリが見つかりません。画面を読み込み直してください。")
 
 
 # --------------------------------------------------------------------------- sessions
@@ -131,6 +159,7 @@ def get_session(request: Request, sid: str) -> dict:
         return {
             "session": session_dict(session, cfg_of(request)),
             "speakers": speakers_list(speakers),
+            "merged": merged_speakers_list(repo.list_speaker_merges(sid), speakers),
             "segments": [segment_dict(seg, names) for seg in repo.list_segments(sid)],
             "summary": summary_dict(latest, summary_text(repo, latest)) if latest else None,
             "summaries": [summary_meta(s) for s in repo.list_summaries(sid)],
@@ -138,19 +167,30 @@ def get_session(request: Request, sid: str) -> dict:
         }
 
 
-@router.get("/sessions/{sid}/jobs")
-def get_jobs(request: Request, sid: str) -> dict:
-    """Light-weight status for polling."""
+def _jobs_state(request: Request, sid: str) -> dict:
+    """The recording's processing state: ``status`` is the stored one, ``display_status`` what the badge shows
+    (a recording that only waits is 「待機中」), ``queue`` its place in the queue or None (design §20)."""
     with open_db(request) as repo:
         session = require_session(repo, sid)
         jobs = repo.list_jobs(sid)
-        return {
-            "status": SessionStatus(session.status).value,
-            "status_label": status_label(session.status),
-            "active": jobs_active(jobs),
-            "stoppable": jobs_stoppable(jobs),
-            "jobs": [job_dict(j) for j in jobs],
-        }
+        item = queue_overview(cfg_of(request), repo, paths_of(request)).items().get(sid)
+    code, label = display_status(session, item)
+    return {
+        "status": SessionStatus(session.status).value,
+        "status_label": status_label(session.status),
+        "display_status": code,
+        "display_label": label,
+        "active": jobs_active(jobs),
+        "stoppable": jobs_stoppable(jobs),
+        "jobs": [job_dict(j) for j in jobs],
+        "queue": queue_item_dict(item) if item else None,
+    }
+
+
+@router.get("/sessions/{sid}/jobs")
+def get_jobs(request: Request, sid: str) -> dict:
+    """Light-weight status for polling."""
+    return _jobs_state(request, sid)
 
 
 @router.get("/sessions/{sid}/summaries/{version}")
@@ -195,7 +235,13 @@ def patch_session(request: Request, sid: str, body: SessionPatch) -> dict:
             if any(v not in ("local", "colab") for v in locations.values()):
                 raise HTTPException(400, "処理場所は local か colab で指定してください。")
             fields["locations"] = locations
-        updated = repo.update_session(sid, **fields) if fields else session
+        with repo.transaction():  # the category must not disappear between the check and the update
+            if "category_id" in given:
+                cid = given["category_id"]
+                if cid is not None and not _category_exists(repo, cid):
+                    raise HTTPException(400, "カテゴリが見つかりません。")
+                fields["category_id"] = cid
+            updated = repo.update_session(sid, **fields) if fields else session
         return {"session": session_dict(updated, cfg)}
 
 
@@ -300,20 +346,18 @@ def stop(request: Request, sid: str) -> dict:
         result = control.request_stop(cfg, session_id=sid)
     except LookupError:
         raise HTTPException(404, "セッションが見つかりません。") from None
-    with open_db(request) as repo:
-        session = require_session(repo, sid)
-        jobs = repo.list_jobs(sid)
-    return {
-        **result.to_dict(),
-        "status": SessionStatus(session.status).value,
-        "status_label": status_label(session.status),
-        "active": jobs_active(jobs),
-        "stoppable": jobs_stoppable(jobs),
-        "jobs": [job_dict(j) for j in jobs],
-    }
+    return {**result.to_dict(), **_jobs_state(request, sid)}
 
 
 # --------------------------------------------------------------------------- speakers, cut, export
+def _requeue_export(repo: Repository, sid: str) -> bool:
+    """Queue export.md again after the speakers changed, like `speakers rename` (False: never processed)."""
+    if not repo.list_jobs(sid):
+        return False
+    enqueue_session(repo, sid, only=[Step.export])
+    return True
+
+
 @router.put("/sessions/{sid}/speakers/{label}")
 def rename_speaker(request: Request, sid: str, label: str, body: SpeakerBody) -> dict:
     with open_db(request) as repo:
@@ -323,12 +367,61 @@ def rename_speaker(request: Request, sid: str, label: str, body: SpeakerBody) ->
         except LookupError:
             raise HTTPException(404, "話者が見つかりません。") from None
         speakers = speakers_list(repo.list_speakers(sid))
-        refresh_export = bool(repo.list_jobs(sid))
-        if refresh_export:  # like `speakers rename`: rewrite export.md with the new name
-            enqueue_session(repo, sid, only=[Step.export])
+        refresh_export = _requeue_export(repo, sid)
     if refresh_export:
         _spawn(cfg_of(request))
     return {"speakers": speakers}
+
+
+def _change_merge(request: Request, sid: str, change: Callable[[Repository], object], missing: str) -> dict:
+    """Merge or unmerge speakers and answer with the new state, all in one transaction (design §21)."""
+    with open_db(request) as repo:
+        require_session(repo, sid)
+        with repo.transaction():
+            # These steps would undo the change or overwrite it when they finish.
+            unfinished = (JobState.pending, JobState.running, JobState.waiting_colab)
+            if any(j.step in (Step.diarize, Step.assign) and j.state in unfinished for j in repo.list_jobs(sid)):
+                raise HTTPException(
+                    409,
+                    "話者分離の処理中（または順番待ち）のため、今は変更できません。終わってからやり直してください。",
+                )
+            try:
+                change(repo)
+            except LookupError:
+                raise HTTPException(404, missing) from None
+            refresh_export = _requeue_export(repo, sid)
+            speakers = repo.list_speakers(sid)
+            rows = repo.conn.execute("SELECT speaker FROM segments WHERE session_id = ? ORDER BY seq", (sid,))
+            result = {
+                "speakers": speakers_list(speakers),
+                "merged": merged_speakers_list(repo.list_speaker_merges(sid), speakers),
+                "segment_speakers": [r["speaker"] for r in rows],
+            }
+    if refresh_export:
+        _spawn(cfg_of(request))
+    return result
+
+
+@router.post("/sessions/{sid}/speakers/{label}/merge")
+def merge_speaker(request: Request, sid: str, label: str, body: MergeBody) -> dict:
+    if label == body.into:
+        raise HTTPException(400, "同じ話者どうしは統合できません。")
+    return _change_merge(
+        request,
+        sid,
+        lambda repo: repo.merge_speakers(sid, label, body.into),
+        "話者が見つかりません。ほかの画面で変更された可能性があります。",
+    )
+
+
+@router.delete("/sessions/{sid}/speakers/{label}/merge")
+def unmerge_speaker(request: Request, sid: str, label: str) -> dict:
+    return _change_merge(
+        request,
+        sid,
+        lambda repo: repo.unmerge_speaker(sid, label),
+        "統合した話者が見つかりません。ほかの画面で変更された可能性があります。",
+    )
 
 
 @router.post("/sessions/{sid}/cut")
@@ -410,6 +503,7 @@ def _run_import(
     template: str | None = None,
     locations: dict[str, str] | None = None,
     join: bool = False,
+    category: int | None = None,
 ) -> tuple[list[str], list[str], list[str], int]:
     """Import the saved uploads -> ``(session ids, errors, notices, joined)``.
 
@@ -440,6 +534,11 @@ def _run_import(
         )
         created = repo.get_session(ids[0]) if join and len(ids) == 1 else None
         joined = int(created.meta.get("joined") or 0) if created else 0
+        if category is not None:
+            with repo.transaction():
+                if repo.get_category(category) is not None:  # deleted while uploading: stay 未分類
+                    for sid in ids:
+                        repo.update_session(sid, category_id=category)
     finally:
         repo.close()
     return ids, errors, notices, joined
@@ -477,6 +576,7 @@ async def upload(request: Request) -> JSONResponse:
         except ValueError:
             raise HTTPException(400, "処理場所の指定が正しくありません。") from None
         join = _form_flag(form.get("join"))
+        category = _form_category(request, form.get("category"))
         upload_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         saved: list[Path] = []
         shown: dict[str, str] = {}  # saved name -> name the user picked (for error messages)
@@ -492,7 +592,7 @@ async def upload(request: Request) -> JSONResponse:
             shown[dest.name] = name
         try:
             ids, errors, notices, joined = await run_in_threadpool(
-                _run_import, cfg, paths, saved, title, template, locations, join
+                _run_import, cfg, paths, saved, title, template, locations, join, category
             )
         except NotImplementedError:
             raise HTTPException(501, "取り込み機能はまだ実装されていません。") from None

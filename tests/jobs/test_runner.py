@@ -256,6 +256,33 @@ def test_done_notification_uses_title_or_datetime(cfg, repo, steps, add_session,
     assert titled.id and plain.id
 
 
+def test_export_refresh_is_not_announced_as_a_new_summary(cfg, repo, steps, add_session, sysstate, notes):
+    s = add_session(title="定例ミーティング")
+    run_pending(cfg)
+    notes.clear()
+
+    queue.enqueue_session(repo, s.id, only=[Step.export])  # what a speaker rename or merge does
+    report = run_pending(cfg)
+    assert report.processed == [s.id]
+    assert steps.steps_of(s.id)[-1] == "export"
+    assert notes == []
+
+    queue.enqueue_session(repo, s.id, from_step=Step.summarize)
+    run_pending(cfg)
+    assert notes == [("VoiceVault", "要約ができました：定例ミーティング")]
+
+
+def test_first_export_in_a_later_run_is_announced(cfg, repo, steps, add_session, sysstate, notes):
+    s = add_session(title="定例ミーティング")
+    for job in repo.list_jobs(s.id):  # the previous run ended just before the export
+        if job.step is not Step.export:
+            queue.mark_running(repo, job.id)
+            queue.mark_done(repo, job.id)
+    run_pending(cfg)
+    assert steps.steps_of(s.id) == ["export"]
+    assert notes == [("VoiceVault", "要約ができました：定例ミーティング")]
+
+
 def test_title_set_by_summarize_step_is_used(cfg, repo, steps, add_session, sysstate, notes):
     s = add_session()
 

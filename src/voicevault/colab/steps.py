@@ -241,7 +241,9 @@ def diarize(ctx: StepContext) -> None:
     except (KeyError, TypeError, ValueError, AttributeError) as e:
         raise ColabError("Colab の VM から受け取った話者分離の結果の形式が正しくありません。") from e
     write_diarization(work / DIARIZATION_FILE, name, turns)
-    ctx.repo.upsert_speakers(sid, speaker_totals(turns))
+    with ctx.repo.transaction():
+        ctx.repo.clear_speaker_merges(sid)  # like the local step (design §21)
+        ctx.repo.upsert_speakers(sid, speaker_totals(turns))
     ctx.log.info(
         "colab diarize: session %s, pipeline %s, %d turns, %d speakers",
         sid,

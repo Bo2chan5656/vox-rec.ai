@@ -1,8 +1,9 @@
 {% extends "base.html" %}
 {% set nav = "sessions" %}
 {% block title %}{{ session.title_display }} - VoiceVault{% endblock %}
+{% block head %}<link rel="stylesheet" href="{{ asset('speakers.css') }}">{% endblock %}
 {% block content %}
-<div id="session" data-sid="{{ session.id }}" data-offset-ms="{{ audio_offset_ms }}" data-active="{{ 'true' if jobs_active else 'false' }}">
+<div id="session" data-sid="{{ session.id }}" data-offset-ms="{{ audio_offset_ms }}" data-active="{{ 'true' if jobs_active else 'false' }}" data-queue-kind="{{ queue.kind if queue else '' }}">
 
 <p class="crumb"><a href="/">← 録音一覧</a>{% if parent %} ／ 切り出し元: <a href="/sessions/{{ parent.id }}">{{ parent.title_display }}</a>{% endif %}</p>
 
@@ -13,21 +14,30 @@
     <span>長さ {{ session.duration_ms | duration }}</span>
     <span>{{ session.input_label }}</span>
     {% if (source_count | default(0)) > 1 %}<span>{{ source_count }} ファイルをつなげた録音</span>{% endif %}
-    <span id="session-status" class="badge st-{{ session.status }}">{{ session.status_label }}</span>
+    <span id="session-status" class="badge st-{{ display_status }}">{{ display_label }}</span>
     <span class="badge ext-{{ session.external_scope }}" title="外部送信の範囲">{{ session.external_label }}</span>
   </p>
 </section>
 
 <section class="card" id="jobs-card">
   <h2>処理状況</h2>
+  <p id="session-queue" class="session-queue" data-state="{{ queue.state if queue else '' }}"{% if not queue %} hidden{% endif %}>
+    <span class="activity-dot" aria-hidden="true"></span>
+    <span id="session-queue-line" role="status">{{ queue.status_line if queue else '' }}</span>
+    <span id="session-queue-time" class="queue-time">{% if queue and queue.elapsed_s is not none %}経過 {{ (queue.elapsed_s * 1000) | duration }}{% endif %}</span>
+    <a class="small" href="/#queue-card">処理全体の状況を見る</a>
+  </p>
+  {% set _interrupted = queue and queue.reason == 'interrupted' %}
   {% if jobs %}
   <ol id="jobs" class="jobs">
     {% for j in jobs %}
     <li data-step="{{ j.step }}" data-state="{{ j.state }}">
       <span class="job-name">{{ j.step_label }}</span>
-      <span class="badge js-{{ j.state }}">{{ j.state_label }}</span>
+      {% set _broken = _interrupted and j.state == 'running' %}
+      <span class="badge js-{{ 'interrupted' if _broken else j.state }}">{{ '中断' if _broken else j.state_label }}</span>
       <span class="job-loc muted small" title="処理場所">{{ j.location_label }}</span>
-      <progress max="100" value="{{ (j.progress * 100) | round | int }}"{% if j.state != 'running' %} hidden{% endif %}></progress>
+      <progress max="100" value="{{ (j.progress * 100) | round | int }}"{% if j.state != 'running' or _broken %} hidden{% endif %}></progress>
+      <span class="job-time muted small">{% if j.elapsed_s is not none and not _broken %}{{ '経過' if j.state == 'running' else '所要' }} {{ (j.elapsed_s * 1000) | duration }}{% endif %}</span>
       <span class="job-error">{{ j.error or '' }}</span>
     </li>
     {% endfor %}
@@ -133,9 +143,11 @@
     <label class="small"><input type="checkbox" id="follow" checked> 再生に合わせてスクロール</label>
   </div>
   {% if speakers %}
+  {# The drag handle and the merge select of each speaker are added by speakers.js. #}
+  <p class="muted small" id="speakers-help"{% if speakers | length < 2 %} hidden{% endif %}>同じ人が分かれているときは、⠿ をつまんで同じ人に重ねると 1 人にまとめられます。</p>
   <ul class="speakers" id="speakers">
     {% for sp in speakers %}
-    <li>
+    <li class="speaker" data-label="{{ sp.label }}" data-name="{{ sp.name }}" data-display-name="{{ sp.display_name or '' }}">
       <form class="speaker-form" data-label="{{ sp.label }}" autocomplete="off">
         <span class="swatch spk-{{ loop.index0 % 6 }}"></span>
         <input type="text" name="name" value="{{ sp.display_name or '' }}" placeholder="{{ sp.name }}" maxlength="100" aria-label="{{ sp.name }} の名前">
@@ -144,6 +156,16 @@
     </li>
     {% endfor %}
   </ul>
+  {% set _merged = merged_speakers | default([]) %}
+  <div class="merged" id="merged-speakers"{% if not _merged %} hidden{% endif %}>
+    <h3 id="merged-title">統合した話者</h3>
+    <ul aria-labelledby="merged-title">
+      {% for m in _merged %}
+      <li data-label="{{ m.label }}" data-into="{{ m.into }}"><span class="merged-name">{{ m.name }}</span> → <span class="merged-into">{{ m.into_name }}</span> <button type="button" class="btn small-btn" aria-label="分ける（{{ m.name }}）">分ける</button></li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% if summary %}<p class="muted small" id="merge-hint" hidden>要約の文章は、話者の名前だけを置き換えています。内容から作り直すには「再要約」を実行してください。</p>{% endif %}
   {% endif %}
   {% if segments %}
   <ol class="transcript" id="transcript">
@@ -219,6 +241,12 @@
     <label>タイトル
       <input type="text" name="title" value="{{ session.title or '' }}" maxlength="200">
     </label>
+    <label>カテゴリ
+      <select name="category_id">
+        <option value="">未分類</option>
+        {% for c in categories | default([]) %}<option value="{{ c.id }}"{% if c.id == session.category_id %} selected{% endif %}>{{ c.name }}</option>{% endfor %}
+      </select>
+    </label>
     <label>要約テンプレート
       <select name="template">
         {% for t in templates %}<option value="{{ t.name }}"{% if t.name == session.template %} selected{% endif %}>{{ t.title }}</option>{% endfor %}
@@ -269,4 +297,4 @@
 </div>
 {% endif %}
 {% endblock %}
-{% block scripts %}<script src="{{ asset('session.js') }}" defer></script><script src="{{ asset('qa.js') }}" defer></script>{% endblock %}
+{% block scripts %}<script src="{{ asset('speakers.js') }}" defer></script><script src="{{ asset('session.js') }}" defer></script><script src="{{ asset('qa.js') }}" defer></script>{% endblock %}

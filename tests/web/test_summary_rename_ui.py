@@ -19,6 +19,6 @@ def test_no_summary_has_no_hooks(client, repo, paths, make_session):
     assert "summary-body" not in html and "data-summary-version" not in html
 
 
-def test_session_js_refetches_summary(client):
-    js = client.get("/static/session.js").text
+def test_speakers_js_refetches_summary(client):
+    js = client.get("/static/speakers.js").text
     assert '"/summaries/"' in js and "#summary-body" in js and "#summary-copy-data" in js

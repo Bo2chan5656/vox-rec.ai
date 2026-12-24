@@ -6,6 +6,7 @@
   <meta name="color-scheme" content="light dark">
   <title>{% block title %}VoiceVault{% endblock %}</title>
   <link rel="stylesheet" href="{{ asset('style.css') }}">
+  <link rel="stylesheet" href="{{ asset('queue.css') }}">
   {% block head %}{% endblock %}
 </head>
 <body>
@@ -17,6 +18,7 @@
     <a href="/templates"{% if nav == "templates" %} aria-current="page"{% endif %}>テンプレート</a>
     <a href="/colab"{% if nav == "colab" %} aria-current="page"{% endif %}>Colab</a>
   </nav>
+  {% include "_activity.html" %}
   {% include "_recorder.html" %}
 </header>
 <main class="wrap">
@@ -24,6 +26,7 @@
 </main>
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 <script src="{{ asset('common.js') }}" defer></script>
+<script src="{{ asset('activity.js') }}" defer></script>
 {% block scripts %}{% endblock %}
 </body>
 </html>

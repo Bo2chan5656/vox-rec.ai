@@ -21,8 +21,8 @@ been unavailable for ``processing.colab_fallback_hours``, runs it locally). The 
 as no colab work is left, and always at the end of the run.
 
 Stopping (design §14): while ``run_pending`` holds the lock it keeps ``run/runner.json``
-(``pid``, ``started_at`` and the current ``session_id`` / ``job_id`` / ``step`` / ``location``) up to
-date and, in the main thread, turns SIGTERM into :class:`RunnerStopped` (a ``BaseException``, so the
+(``pid``, ``started_at``, ``ignore_conditions`` and the current ``session_id`` / ``job_id`` / ``step`` /
+``location``) up to date and, in the main thread, turns SIGTERM into :class:`RunnerStopped` (a ``BaseException``, so the
 steps' ``except Exception`` blocks do not swallow it). The interrupted job becomes ``cancelled``,
 the loop ends, the Colab VM is returned and the lock released. ``jobs.control.request_stop`` sends
 the signal.
@@ -217,11 +217,12 @@ def _read_json(path: Path) -> dict | None:
 class _RunnerStatus:
     """Writes ``run/runner.json`` while this process holds the runner lock (removed at the end)."""
 
-    def __init__(self, paths: Paths) -> None:
+    def __init__(self, paths: Paths, *, ignore_conditions: bool = False) -> None:
         self.path = runner_json_path(paths)
         self.data: dict = {
             "pid": os.getpid(),
             "started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "ignore_conditions": bool(ignore_conditions),  # run-once --force (design §20)
             "session_id": None,
             "job_id": None,
             "step": None,
@@ -396,7 +397,7 @@ def run_pending(cfg: Config, *, session_id: str | None = None, ignore_conditions
                 return report  # on a rerun the other runner answers the question
             stop = _StopSignal()
             stop.install()
-            status = _RunnerStatus(paths)
+            status = _RunnerStatus(paths, ignore_conditions=ignore_conditions)
             try:
                 repo = open_repo(paths)
                 try:
@@ -593,6 +594,7 @@ class _Run:
         self.session_id = session_id
         self.ignore_conditions = ignore_conditions
         self.blocked: set[str] = set()  # sessions not processed further in this run
+        self.worked: set[str] = set()  # sessions with a finished step other than export in this run
         self.colab = _ColabHolder(cfg, paths, report)
         self.condition_reason: str | None = None
         self.colab_wait_notified = False
@@ -746,6 +748,8 @@ def _execute(run: _Run, session: Session, job: Job, location: str) -> None:
     log.info("session %s: step %s done (%s) in %.1fs", sid, step.value, location, time.monotonic() - started)
     if location == "colab":
         _clear_colab_waiting(repo, sid)
+    if step is not Step.export:
+        run.worked.add(sid)
     _after_step(run, sid)
 
 
@@ -823,7 +827,13 @@ def _after_step(run: _Run, sid: str) -> None:
         _clear_colab_waiting(run.repo, sid)  # finished (e.g. via the local fallback): start afresh next time
     if sid not in run.report.processed:
         run.report.processed.append(sid)
-        _safe_notify(f"要約ができました：{_session_label(session)}")
+        if sid in run.worked or not _is_export_refresh(run.repo, sid):
+            _safe_notify(f"要約ができました：{_session_label(session)}")
+
+
+def _is_export_refresh(repo: Repository, sid: str) -> bool:
+    """True if the export was a repeat (after a speaker rename or merge): there is no new summary to announce."""
+    return any(j.step is Step.export and j.rerun for j in repo.list_jobs(sid))
 
 
 # --- questions about a recording (design §17) ------------------------------------------------------

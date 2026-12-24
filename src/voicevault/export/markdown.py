@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from voicevault.paths import Paths, atomic_write_text
-from voicevault.summarize.names import apply_speaker_names, used_names_for
+from voicevault.summarize.names import apply_speaker_names, merge_pairs, used_names_for, with_merged_names
 from voicevault.summarize.summarize import (
     demote_headings,
     format_ts,
@@ -68,8 +68,9 @@ def render_session(repo: Repository, session_id: str) -> str:
 
     body = [f"# {title}", "", "## 要約", ""]
     if summary:
-        # Current speaker names in the stored summary (design §18); ``names`` is numbered like summary_text.
-        text = apply_speaker_names(summary.markdown, used_names_for(summary, names), names)
+        # Current speaker names in the stored summary (design §18, §21), the same ones as in summary_text.
+        current = with_merged_names(names, merge_pairs(repo, session_id))
+        text = apply_speaker_names(summary.markdown, used_names_for(summary, current), current)
         body.append(demote_headings(text.strip()))
     else:
         body.append(NO_SUMMARY)

@@ -9,19 +9,25 @@ from voicevault.colab.usage import session_usage
 from voicevault.config import Config
 from voicevault.db import Repository
 from voicevault.jobs.locations import default_location_choice
+from voicevault.jobs.overview import QueueItem, queue_overview
 from voicevault.models import Session, Step
+from voicevault.paths import Paths
 from voicevault.qa import service as qa_service
 from voicevault.summarize import templates as summarize_templates
 from voicevault.summarize.names import summary_text
 from voicevault.web.deps import cfg_of, log, open_db, paths_of, require_session
+from voicevault.web.library import library_context, parse_query
 from voicevault.web.render import (
     STEP_LABELS,
     default_effective_label,
+    display_status,
     effective_all_label,
     effective_locations,
     job_dict,
     jobs_active,
     jobs_stoppable,
+    merged_speakers_list,
+    queue_item_dict,
     render_markdown,
     segment_dict,
     session_dict,
@@ -95,14 +101,24 @@ def template_titles(cfg: Config, session: Session, summaries: list) -> dict[str,
     return titles
 
 
+def queue_items(cfg: Config, repo: Repository, paths: Paths) -> dict[str, QueueItem]:
+    """Queue entries by session id, for the status badges (empty on error: the list must still show)."""
+    try:
+        return queue_overview(cfg, repo, paths).items()
+    except Exception:  # noqa: BLE001
+        log.exception("reading the processing queue failed")
+        return {}
+
+
 @router.get("/", response_class=HTMLResponse)
 def index(request: Request):
     cfg = cfg_of(request)
     with open_db(request) as repo:
-        sessions = [session_summary_dict(s, cfg) for s in repo.list_sessions(limit=LIST_LIMIT)]
+        query = parse_query(request.query_params, repo.list_categories())
+        items = queue_items(cfg, repo, paths_of(request))
+        library = library_context(repo, cfg, query, limit=LIST_LIMIT, items=items)
     context = {
-        "sessions": sessions,
-        "limit": LIST_LIMIT,
+        **library,
         "templates": template_choices(cfg, cfg.summary.default_template),
         "default_template": cfg.summary.default_template,
         "location_options": import_location_options(cfg),
@@ -120,12 +136,15 @@ def session_page(request: Request, sid: str, v: int | None = None):
         session = require_session(repo, sid)
         speakers = repo.list_speakers(sid)
         names = speaker_names(speakers)
+        merged_speakers = merged_speakers_list(repo.list_speaker_merges(sid), speakers)
         speaker_index = {sp.label: i for i, sp in enumerate(speakers)}
         segments = [segment_dict(seg, names) for seg in repo.list_segments(sid)]
         summaries = repo.list_summaries(sid)
         jobs = repo.list_jobs(sid)
+        queue_item = queue_items(cfg, repo, paths).get(sid)
         sources = repo.list_source_files(sid)
         parent = repo.get_session(session.parent_session_id) if session.parent_session_id else None
+        categories = repo.list_categories()
         colab_usage = colab_usage_of(repo, cfg, sid)
         qa_messages = [qa_service.message_dict(m) for m in repo.list_questions(sid)]
         chosen = next((s for s in summaries if s.version == v), None) if v is not None else None
@@ -142,10 +161,16 @@ def session_page(request: Request, sid: str, v: int | None = None):
     for seg in segments:
         seg["speaker_index"] = speaker_index.get(seg["speaker"], len(speaker_index)) if seg["speaker"] else None
 
+    shown_status, shown_label = display_status(session, queue_item)
     context = {
         "session": session_dict(session, cfg),
+        "display_status": shown_status,
+        "display_label": shown_label,
+        "queue": queue_item_dict(queue_item) if queue_item else None,
+        "categories": categories,
         "raw": session,
         "speakers": speakers_list(speakers),
+        "merged_speakers": merged_speakers,
         "segments": segments,
         "summary": chosen,
         "summary_html": render_markdown(shown) if chosen else "",

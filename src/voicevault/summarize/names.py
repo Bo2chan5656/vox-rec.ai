@@ -47,20 +47,18 @@ def rename_pairs(used: Mapping[str, str], current: Mapping[str, str]) -> dict[st
     """old name -> new name for labels whose name changed.
 
     Labels missing on either side, empty names and unchanged names are ignored. An old name used by
-    several labels is ambiguous and skipped.
+    several labels is ambiguous and skipped, unless they all have the same new name (merged speakers).
     """
-    owners: dict[str, int] = {}
-    for name in used.values():
-        if name and name.strip():
-            owners[name.strip()] = owners.get(name.strip(), 0) + 1
-    pairs: dict[str, str] = {}
+    news: dict[str, set[str]] = {}
     for label, old in used.items():
-        new = current.get(label)
-        old = (old or "").strip()
-        new = (new or "").strip()
-        if not old or not new or old == new or owners.get(old, 0) > 1:
-            continue
-        pairs[old] = new
+        if old and old.strip():
+            news.setdefault(old.strip(), set()).add((current.get(label) or "").strip())
+    pairs: dict[str, str] = {}
+    for old, names in news.items():
+        if len(names) == 1:
+            new = next(iter(names))
+            if new and new != old:
+                pairs[old] = new
     return pairs
 
 
@@ -94,9 +92,23 @@ def used_names_for(summary: Summary, labels: Iterable[str]) -> dict[str, str]:
     return default_names(labels)
 
 
+def with_merged_names(names: Mapping[str, str], merges: Iterable[tuple[str, str]]) -> dict[str, str]:
+    """``names`` plus the labels the user merged into another speaker, with that speaker's name (design §21).
+
+    ``merges`` are (label, into_label) pairs; those into a speaker that is not in ``names`` have no effect.
+    """
+    return {**{label: names[into] for label, into in merges if into in names}, **names}
+
+
+def merge_pairs(repo: Repository, sid: str) -> list[tuple[str, str]]:
+    """(label, into_label) of the session's merged speakers, for :func:`with_merged_names`."""
+    return [(m.label, m.into_label) for m in repo.list_speaker_merges(sid)]
+
+
 def current_speaker_names(repo: Repository, sid: str) -> dict[str, str]:
     """label -> current name, numbered like :func:`voicevault.summarize.summarize.speaker_names`
-    (labels from the speakers table and the segments, sorted)."""
+    (labels from the speakers table and the segments, sorted). Merged speakers have the name of the
+    speaker they were merged into. ``web/library.py`` has a batched copy of this."""
     by_label = {
         r["label"]: r["display_name"]
         for r in repo.conn.execute("SELECT label, display_name FROM speakers WHERE session_id = ?", (sid,))
@@ -109,7 +121,8 @@ def current_speaker_names(repo: Repository, sid: str) -> dict[str, str]:
         )
     }
     labels = sorted(set(by_label) | seg_labels)
-    return {lab: speaker_display(lab, by_label.get(lab), i) for i, lab in enumerate(labels)}
+    names = {lab: speaker_display(lab, by_label.get(lab), i) for i, lab in enumerate(labels)}
+    return with_merged_names(names, merge_pairs(repo, sid))
 
 
 def summary_text(repo: Repository, summary: Summary) -> str:

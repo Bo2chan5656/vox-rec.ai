@@ -40,6 +40,7 @@ _STEP_STATUS: dict[Step, SessionStatus] = {
 }
 
 _FINISHED = (JobState.done.value, JobState.skipped.value)
+_NEVER_STARTED = (JobState.pending.value, JobState.skipped.value)
 
 
 def plan_steps(session: Session) -> list[Step]:
@@ -73,6 +74,12 @@ def enqueue_session(
     ends up with one row per step. Without ``only``, ``cancelled`` rows *before* the selected steps
     are reset too (otherwise a stopped earlier step would block the requested ones); with ``only``
     they are kept (e.g. a speaker rename does not restart a stopped session).
+
+    Created and reset rows get ``queued_at`` (now) and ``rerun`` (design §20); other rows keep theirs.
+    ``rerun`` is one value for the whole call, decided before anything is reset: true if any of the
+    session's jobs had ever been started or stopped, i.e. a row is in a state other than ``pending`` /
+    ``skipped`` or already has ``rerun`` set. So re-queuing a session that is still waiting for its first
+    run does not make it a rerun, and re-queuing a waiting rerun keeps it one.
     """
     session = _get_session(repo, session_id)
     planned = set(plan_steps(session))
@@ -84,8 +91,11 @@ def enqueue_session(
     location_for = session.locations or {}
     ts = now_iso()
     with repo.transaction():
-        rows = repo.conn.execute("SELECT id, step, state FROM jobs WHERE session_id = ?", (session_id,)).fetchall()
+        rows = repo.conn.execute(
+            "SELECT id, step, state, rerun FROM jobs WHERE session_id = ?", (session_id,)
+        ).fetchall()
         existing = {r["step"]: r["id"] for r in rows}
+        rerun = int(any(r["rerun"] or r["state"] not in _NEVER_STARTED for r in rows))
         if only is None:
             # A stopped (cancelled) earlier step would block the requested ones forever: redo it as well.
             first = min((STEP_ORDER.index(s) for s in selected), default=len(STEP_ORDER))
@@ -99,17 +109,36 @@ def enqueue_session(
             location = location_for.get(step.value, "local")
             if step.value not in existing:
                 repo.conn.execute(
-                    """INSERT INTO jobs (session_id, step, seq, state, location, progress, attempts, updated_at)
-                       VALUES (?,?,?,?,?,0,0,?)""",
-                    (session_id, step.value, seq, state.value, location, ts),
+                    """INSERT INTO jobs (session_id, step, seq, state, location, progress, attempts, updated_at,
+                         queued_at, rerun)
+                       VALUES (?,?,?,?,?,0,0,?,?,?)""",
+                    (session_id, step.value, seq, state.value, location, ts, ts, rerun),
                 )
             elif step in selected:
                 repo.conn.execute(
                     """UPDATE jobs SET seq = ?, state = ?, location = ?, progress = 0, error = NULL, attempts = 0,
-                         started_at = NULL, finished_at = NULL, updated_at = ? WHERE id = ?""",
-                    (seq, state.value, location, ts, existing[step.value]),
+                         started_at = NULL, finished_at = NULL, updated_at = ?, queued_at = ?, rerun = ?
+                       WHERE id = ?""",
+                    (seq, state.value, location, ts, ts, rerun, existing[step.value]),
                 )
         refresh_session_status(repo, session_id)
+
+
+def _runnable_sql(*, stale_running: bool) -> str:
+    """``SELECT`` of the runnable jobs (at most one per session); one parameter: ``MAX_ATTEMPTS``."""
+    states = "'pending', 'waiting_colab', 'running'" if stale_running else "'pending', 'waiting_colab'"
+    sql = f"""
+        SELECT j.* FROM jobs j JOIN sessions s ON s.id = j.session_id
+        WHERE (j.state IN ({states}) OR (j.state = 'failed' AND j.attempts < ?))
+          AND NOT EXISTS (SELECT 1 FROM jobs p WHERE p.session_id = j.session_id AND p.seq < j.seq
+                          AND p.state NOT IN ('done', 'skipped'))
+    """
+    if not stale_running:
+        sql += " AND NOT EXISTS (SELECT 1 FROM jobs r WHERE r.session_id = j.session_id AND r.state = 'running')"
+    return sql
+
+
+_RUN_ORDER = " ORDER BY s.started_at, s.id, j.seq"
 
 
 def next_pending(repo: Repository, *, session_id: str | None = None) -> tuple[Session, Job] | None:
@@ -120,24 +149,27 @@ def next_pending(repo: Repository, *, session_id: str | None = None) -> tuple[Se
     done/skipped; and the session has no running job. ``cancelled`` jobs are never picked and
     block the later steps of their session. ``session_id`` restricts the search to one session.
     """
-    sql = """
-        SELECT j.* FROM jobs j JOIN sessions s ON s.id = j.session_id
-        WHERE (j.state IN ('pending', 'waiting_colab') OR (j.state = 'failed' AND j.attempts < ?))
-          AND NOT EXISTS (SELECT 1 FROM jobs r WHERE r.session_id = j.session_id AND r.state = 'running')
-          AND NOT EXISTS (SELECT 1 FROM jobs p WHERE p.session_id = j.session_id AND p.seq < j.seq
-                          AND p.state NOT IN ('done', 'skipped'))
-    """
+    sql = _runnable_sql(stale_running=False)
     params: list[object] = [MAX_ATTEMPTS]
     if session_id is not None:
         sql += " AND j.session_id = ?"
         params.append(session_id)
-    sql += " ORDER BY s.started_at, s.id, j.seq LIMIT 1"
-    row = repo.conn.execute(sql, params).fetchone()
+    row = repo.conn.execute(f"{sql}{_RUN_ORDER} LIMIT 1", params).fetchone()
     if row is None:
         return None
     job = row_to_job(row)
     srow = repo.conn.execute("SELECT * FROM sessions WHERE id = ?", (job.session_id,)).fetchone()
     return row_to_session(srow), job
+
+
+def runnable_jobs(repo: Repository, *, stale_running: bool = False) -> list[Job]:
+    """The next job of every session that has one, in the order :func:`next_pending` picks the sessions.
+
+    ``stale_running``: no runner is alive, so a ``running`` row was left by an interrupted run and counts
+    like the ``pending`` one the next runner turns it into (:func:`reset_stale_running`).
+    """
+    sql = _runnable_sql(stale_running=stale_running) + _RUN_ORDER
+    return [row_to_job(r) for r in repo.conn.execute(sql, (MAX_ATTEMPTS,))]
 
 
 def _session_of_job(repo: Repository, job_id: int) -> str | None:

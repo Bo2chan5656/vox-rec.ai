@@ -82,6 +82,12 @@ QA_STATE_LABELS: dict[QaState, str] = {
 }
 """Japanese labels of the question states (design §17)."""
 
+CATEGORY_COLORS = 8
+"""Number of category colors: ``Category.color`` is 0..CATEGORY_COLORS-1 (CSS ``.cat-0`` ...; design §19)."""
+
+MAX_CATEGORY_NAME = 40
+"""Longest category name in characters (after whitespace normalisation)."""
+
 
 @dataclass
 class Session:
@@ -107,6 +113,18 @@ class Session:
     meta: dict = field(default_factory=dict)
     created_at: str = ""
     updated_at: str = ""
+    category_id: int | None = None  # None = 未分類 (design §19)
+
+
+@dataclass
+class Category:
+    """A user-defined category; a session belongs to at most one (table ``categories``, design §19)."""
+
+    id: int
+    name: str
+    color: int  # 0..CATEGORY_COLORS-1
+    position: int  # display order, from 0 without gaps
+    created_at: str
 
 
 @dataclass
@@ -146,6 +164,7 @@ class Segment:
     id: int | None = None  # set when read from the DB
     seq: int | None = None  # set when read from the DB (replace_segments renumbers)
     session_id: str | None = None
+    merged_from: str | None = None  # the segment's own label while its speaker is merged into another (design §21)
 
 
 @dataclass
@@ -154,6 +173,19 @@ class Speaker:
     display_name: str | None = None
     total_ms: int = 0
     session_id: str | None = None
+
+
+@dataclass
+class SpeakerMerge:
+    """A speaker the user merged into another one (table ``speaker_merges``, design §21)."""
+
+    session_id: str
+    label: str  # the speaker that is gone
+    into_label: str  # the speaker it belongs to now (never itself merged)
+    display_name: str | None  # its own name, given back by an unmerge
+    name_moved: bool  # into_label took this name
+    total_ms: int  # its own speaking time, without speakers merged into it earlier
+    created_at: str
 
 
 @dataclass
@@ -184,6 +216,8 @@ class Job:
     started_at: str | None
     finished_at: str | None
     updated_at: str
+    queued_at: str | None = None  # when enqueue_session created/reset the row; None = before v5 (design §20)
+    rerun: bool = False  # queued again after the session's processing had already started (design §20)
 
 
 @dataclass

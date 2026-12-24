@@ -41,6 +41,7 @@ from typing import TYPE_CHECKING
 
 from voicevault.models import Segment, Session, Speaker, speaker_display
 from voicevault.summarize import llm
+from voicevault.summarize.names import merge_pairs, with_merged_names
 from voicevault.summarize.repetition import collapse_repetition, repeated_lines
 from voicevault.summarize.templates import Template, TemplateNotFoundError, load_template, render
 
@@ -591,8 +592,9 @@ def summarize_session(
     segments = repo.list_segments(session_id)
     speakers = repo.list_speakers(session_id)
     transcript = format_transcript(segments, speakers)
-    # The names in the transcript sent to the LLM, so later renames can be shown in it (design §18).
-    used_names = speaker_names(segments, speakers)
+    # The names in the transcript sent to the LLM, so later renames can be shown in it (design §18). With the
+    # merged speakers, so that a name shared by two people after an unmerge is left alone (design §21).
+    used_names = with_merged_names(speaker_names(segments, speakers), merge_pairs(repo, session_id))
     if not transcript.strip():
         log.info("session %s: empty transcript, skipping the LLM", session_id)
         return repo.add_summary(
