@@ -161,7 +161,12 @@
 <section class="card">
   <div class="row between">
     <h2>文字起こし</h2>
-    <label class="small"><input type="checkbox" id="follow" checked> 再生に合わせてスクロール</label>
+    <div class="row summary-tools">
+    <label class="check small"><input type="checkbox" id="follow" checked> 再生に合わせてスクロール</label>
+    {% if segments %}
+    <button type="button" id="transcript-copy" class="btn small-btn" title="文字起こしをコピーします（時刻は省きます）">コピー</button>
+    {% endif %}
+    </div>
   </div>
   {% if speakers %}
   {# The drag handle and the merge select of each speaker are added by speakers.js. #}

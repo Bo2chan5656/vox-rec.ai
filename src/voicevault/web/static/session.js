@@ -26,8 +26,7 @@
     }
   }
 
-  /* ---------------------------------------------------------------- copy summary (times omitted) */
-  const copyBtn = $("#summary-copy");
+  /* ---------------------------------------------------------------- copy summary / transcript (times omitted) */
   function copyViaTextarea(text) {
     const ta = document.createElement("textarea");
     ta.value = text;
@@ -44,6 +43,17 @@
     ta.remove();
     return ok;
   }
+  async function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch (e) {
+        /* fall through */
+      }
+    }
+    return copyViaTextarea(text);
+  }
   async function copyRich(markdown, html) {
     if (window.ClipboardItem && navigator.clipboard && navigator.clipboard.write) {
       try {
@@ -58,38 +68,57 @@
         /* fall through */
       }
     }
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      try {
-        await navigator.clipboard.writeText(markdown);
-        return true;
-      } catch (e) {
-        /* fall through */
-      }
-    }
-    return copyViaTextarea(markdown);
+    return copyText(markdown);
   }
-  if (copyBtn) {
-    let copyTimer = null;
-    copyBtn.addEventListener("click", async () => {
-      let data = { markdown: "", html: "" };
-      try {
-        data = JSON.parse(($("#summary-copy-data") || {}).textContent || "{}");
-      } catch (e) {
-        /* empty data */
+
+  function copySummary() {
+    let data = { markdown: "", html: "" };
+    try {
+      data = JSON.parse(($("#summary-copy-data") || {}).textContent || "{}");
+    } catch (e) {
+      /* empty data */
+    }
+    return copyRich(data.markdown || "", data.html || "");
+  }
+
+  /* The transcript as shown now, so renamed and merged speakers are right: a line per segment, under the
+     speaker's name whenever the speaker changes. */
+  function transcriptText() {
+    const parts = [];
+    let speaker = "";
+    document.querySelectorAll("#transcript .seg").forEach((seg) => {
+      const text = $(".txt", seg).textContent.trim();
+      if (!text) return;
+      const tag = $(".spk", seg);
+      const name = tag ? tag.textContent : "";
+      if (name !== speaker) {
+        if (parts.length) parts.push("");
+        if (name) parts.push(name);
+        speaker = name;
       }
-      const ok = await copyRich(data.markdown || "", data.html || "");
-      if (!ok) {
+      parts.push(text);
+    });
+    return parts.join("\n");
+  }
+
+  function setupCopy(button, copy, message) {
+    if (!button) return;
+    let timer = null;
+    button.addEventListener("click", async () => {
+      if (!(await copy())) {
         toast("コピーできませんでした。", "error");
         return;
       }
-      toast("要約をコピーしました（時刻は省いています）。");
-      copyBtn.textContent = "コピーしました";
-      clearTimeout(copyTimer);
-      copyTimer = setTimeout(() => {
-        copyBtn.textContent = "コピー";
+      toast(message);
+      button.textContent = "コピーしました";
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        button.textContent = "コピー";
       }, 2000);
     });
   }
+  setupCopy($("#summary-copy"), copySummary, "要約をコピーしました（時刻は省いています）。");
+  setupCopy($("#transcript-copy"), () => copyText(transcriptText()), "文字起こしをコピーしました（時刻は省いています）。");
 
   /* ---------------------------------------------------------------- transcript <-> player */
   const segs = Array.from(document.querySelectorAll("#transcript .seg"));
