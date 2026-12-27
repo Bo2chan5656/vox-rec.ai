@@ -1,7 +1,8 @@
 {% extends "base.html" %}
+{% from "_memo.html" import memo_field %}
 {% set nav = "sessions" %}
 {% block title %}録音一覧 - VoiceVault{% endblock %}
-{% block head %}<link rel="stylesheet" href="{{ asset('library.css') }}">{% endblock %}
+{% block head %}<link rel="stylesheet" href="{{ asset('library.css') }}"><link rel="stylesheet" href="{{ asset('memo.css') }}"><link rel="stylesheet" href="{{ asset('trim.css') }}">{% endblock %}
 {% block content %}
 {% include "_queue.html" %}
 <section class="card">
@@ -18,7 +19,7 @@
       <label id="upload-join-row" class="join-row" hidden>
         <input type="checkbox" id="upload-join" name="join" value="1" checked> 1つの録音としてまとめる
       </label>
-      <p id="upload-join-hint" class="small muted" hidden>30分ごとに分かれた録音など、続けて録ったファイルを録音時刻の順につなげて1つとして処理します。</p>
+      <p id="upload-join-hint" class="small muted" hidden>30分ごとに分かれた録音など、続けて録ったファイルを録音時刻の順につなげて1つとして処理します。トリミングで間を除いた部分は無音になります（録音時刻がわからないファイルは、すき間なくつなげます）。</p>
     </div>
     <div class="row">
       <input type="text" id="upload-title" name="title" maxlength="200" placeholder="タイトル（任意）" aria-label="タイトル（任意）">
@@ -39,7 +40,11 @@
         </select>
       </label>
     </div>
-    <p class="muted small">Colab（音声を含む）は録音の音声も Google Colab に送ります。Colab（要約のみ）は文字起こしのテキストだけを送ります。処理はこの選択で始まります。</p>
+    <details id="upload-memo-box" class="memo-box">
+      <summary>メモを追加（任意）<span id="upload-memo-state"></span></summary>
+      {{ memo_field("upload-memo", "", memo_max_store | default(20000), memo_max_summary | default(4000)) }}
+    </details>
+    <p class="muted small">Colab（音声を含む）は、文字起こしとメモに加えて録音の音声も Google Colab に送ります。Colab（要約のみ）は、文字起こしとメモのテキストだけを送ります。処理はこの選択で始まります。</p>
     <div class="row">
       <button type="submit" id="upload-start" class="btn btn-primary" disabled>取り込んで処理を開始</button>
       <button type="button" id="upload-cancel" class="btn" disabled>取り消し</button>
@@ -184,4 +189,6 @@
 </section>
 {% endblock %}
 {% block scripts %}<script src="{{ asset('queue.js') }}" defer></script>
+<script src="{{ asset('memo.js') }}" defer></script>
+<script src="{{ asset('trim.js') }}" defer></script>
 <script src="{{ asset('index.js') }}" defer></script>{% endblock %}

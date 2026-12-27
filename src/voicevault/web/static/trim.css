@@ -1,0 +1,59 @@
+/* Files chosen for import and the trim editor (design §23). Tokens come from style.css. */
+.pending-list { list-style: none; padding: 0; max-height: 15em; }
+.pending-list:has(.is-trimming) { max-height: none; overflow: visible; }
+.pending-file { padding: 4px 0; border-top: 1px solid var(--line); }
+.pending-file:first-child { border-top: 0; }
+.pending-row { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 12px; }
+.pending-name { flex: 1 1 12em; min-width: 0; overflow-wrap: anywhere; }
+.trim-range { font-weight: 600; font-variant-numeric: tabular-nums; }
+
+.trim-editor { display: grid; gap: 10px; margin: 6px 0 8px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; }
+.trim-editor > * { min-width: 0; }
+.trim-editor p { margin: 0; }
+.trim-editor [hidden], .trim-editor[hidden], .trim-range[hidden] { display: none; }
+.trim-status { min-height: 1.6em; }
+
+/* ---- waveform: the handles stand outside the selection, so they never cover each other ---- */
+.trim-wave { padding: 0 24px; }
+.trim-track { position: relative; height: 96px; }
+.trim-track canvas { display: block; width: 100%; height: 100%; }
+.trim-track.is-playable canvas { cursor: pointer; }
+.trim-wave.is-loading .trim-track { animation: trim-wait 1.6s ease-in-out infinite; }
+@keyframes trim-wait { 50% { opacity: .45; } }
+@media (prefers-reduced-motion: reduce) { .trim-wave.is-loading .trim-track { animation: none; } }
+.trim-handle {
+  position: absolute; top: 0; height: 80px; width: 24px; background: var(--accent); cursor: ew-resize; touch-action: none;
+  user-select: none; -webkit-user-select: none;
+}
+.trim-handle-start { transform: translateX(-100%); border-radius: 8px 0 0 8px; }
+.trim-handle-end { border-radius: 0 8px 8px 0; }
+.trim-handle::before {
+  content: ""; position: absolute; left: 9px; top: 28px; width: 6px; height: 24px;
+  border-left: 2px solid var(--accent-fg); border-right: 2px solid var(--accent-fg);
+}
+.trim-playhead {
+  position: absolute; top: 0; height: 80px; width: 2px; margin-left: -1px; background: var(--rec); pointer-events: none;
+}
+.trim-editor.is-disabled .trim-wave { opacity: .5; }
+.trim-editor.is-disabled .trim-handle, .trim-editor.is-disabled canvas { cursor: not-allowed; }
+
+/* ---- controls ---- */
+.trim-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; }
+.trim-times { align-items: end; }
+.trim-play { min-width: 9.5em; }
+.trim-position { min-width: 9.5em; font-variant-numeric: tabular-nums; }
+.trim-time { font-variant-numeric: tabular-nums; }
+.trim-time[aria-invalid="true"] { border-color: var(--danger); }
+.trim-length { padding: 6px 0; font-variant-numeric: tabular-nums; }
+.trim-length:empty { display: none; }
+.trim-reset { margin-bottom: 4px; }
+.trim-error { color: var(--danger); }
+.trim-error:empty { display: none; }
+
+@media (max-width: 640px) {
+  .pending-name { flex-basis: 100%; }
+  .trim-toggle { margin-left: auto; }
+  .trim-editor { padding: 10px; }
+  .trim-times label { flex: 1 1 7em; }
+  .trim-times input { width: 100%; }
+}

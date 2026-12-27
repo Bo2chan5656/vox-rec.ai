@@ -1,4 +1,4 @@
-"""CLI: ``session list|show|cut|delete`` (owner: B)."""
+"""CLI: ``session list|show|memo|cut|delete`` (owner: B)."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from voicevault.cli._common import load_cfg, open_repository
 from voicevault.ids import parse_iso
 from voicevault.models import SESSION_STATUS_LABELS, InputType, JobState, SessionStatus, speaker_display
 from voicevault.paths import Paths
+from voicevault.summarize.memo import memo_hash, normalize_memo, read_memo_file
 
 if TYPE_CHECKING:
     from voicevault.db import Repository
@@ -42,6 +43,8 @@ JOB_STATE_LABELS = {
     JobState.waiting_colab: "Colab待ち",
     JobState.cancelled: "停止",
 }
+MEMO_PREVIEW_LINES = 3  # ``session show``
+MEMO_PREVIEW_WIDTH = 100
 
 
 def _width(text: str) -> int:
@@ -102,6 +105,18 @@ def _resolve(repo: Repository, sid: str) -> Session:
     raise typer.Exit(1)
 
 
+def _memo_section(memo: str | None, sid: str) -> list[str]:
+    """The memo part of ``session show``: its length and the first few lines."""
+    if not memo:
+        return ["\nメモ:", "  なし"]
+    lines = [line for line in memo.split("\n") if line.strip()]
+    preview = [_truncate(line, MEMO_PREVIEW_WIDTH) for line in lines[:MEMO_PREVIEW_LINES]]
+    out = [f"\nメモ（{len(memo):,} 文字）:", *(f"  {line}" for line in preview)]
+    if preview != lines:
+        out.append(f"  （全文は voicevault session memo {sid} で表示します）")
+    return out
+
+
 def _remove_session_dir(paths: Paths, sid: str) -> None:
     d = paths.session_dir(sid)
     if d.exists():
@@ -115,7 +130,7 @@ def _remove_session_dir(paths: Paths, sid: str) -> None:
 
 
 def register(app: typer.Typer) -> None:
-    session_app = typer.Typer(help="セッションを一覧・表示・切り出し・削除します。", no_args_is_help=True)
+    session_app = typer.Typer(help="セッションを一覧・表示・切り出し・削除し、メモを付けます。", no_args_is_help=True)
     app.add_typer(session_app, name="session")
 
     @session_app.command("list")
@@ -217,6 +232,9 @@ def register(app: typer.Typer) -> None:
         else:
             out("  なし")
 
+        for line in _memo_section(s.memo, s.id):
+            out(line)
+
         out("\n要約:")
         if summary:
             out(
@@ -225,6 +243,41 @@ def register(app: typer.Typer) -> None:
             )
         else:
             out("  なし")
+
+    @session_app.command("memo")
+    def memo(
+        session_id: Annotated[str, typer.Argument(metavar="ID", help="セッションID。")],
+        text: Annotated[str | None, typer.Option("--text", help="メモの内容（今のメモと置き換えます）。")] = None,
+        file: Annotated[
+            Path | None, typer.Option("--file", help="テキストのファイル（txt・md など）の内容をメモにします。")
+        ] = None,
+        clear: Annotated[bool, typer.Option("--clear", help="メモを消します。")] = False,
+    ) -> None:
+        """録音のメモ（要約と質問のときに LLM に渡す参考資料）を表示・変更します。"""
+        if sum((text is not None, file is not None, clear)) > 1:
+            typer.echo("--text・--file・--clear は、どれか1つだけを指定してください。", err=True)
+            raise typer.Exit(2)
+        cfg = load_cfg()
+        with open_repository(cfg) as repo:
+            s = _resolve(repo, session_id)
+            if text is None and file is None and not clear:
+                typer.echo(s.memo or "メモはありません。")
+                return
+            value = None
+            if not clear:
+                try:
+                    value = normalize_memo(read_memo_file(file) if file is not None else text)
+                except ValueError as e:
+                    typer.echo(str(e), err=True)
+                    raise typer.Exit(1) from e
+                if value is None:
+                    typer.echo("メモが空です。メモを消すときは --clear を指定してください。", err=True)
+                    raise typer.Exit(1)
+            repo.update_session(s.id, memo=value)
+            summary = repo.latest_summary(s.id)
+        typer.echo(f"メモを保存しました（{len(value):,} 文字）。" if value else "メモを消しました。")
+        if summary and summary.memo_hash != memo_hash(value):
+            typer.echo(f"要約はメモを変える前のものです。作り直すには: voicevault summarize {s.id}")
 
     @session_app.command("cut")
     def cut(

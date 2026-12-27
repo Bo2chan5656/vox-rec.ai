@@ -32,6 +32,7 @@ from voicevault.models import (
     Summary,
     speaker_display,
 )
+from voicevault.summarize.memo import memo_hash
 
 INPUT_LABELS: dict[str, str] = {
     InputType.import_.value: "取り込み",
@@ -259,11 +260,35 @@ def session_dict(s: Session, cfg: Config | None = None) -> dict:
             "cut_from_ms": s.cut_from_ms,
             "cut_to_ms": s.cut_to_ms,
             "gaps": s.gaps,
+            "memo": s.memo,
             "created_at": s.created_at,
             "updated_at": s.updated_at,
         }
     )
     return d
+
+
+def memo_stale(session: Session, latest: Summary | None) -> bool:
+    """Whether the latest summary was made with another memo than the recording has now (design §22)."""
+    return latest is not None and memo_hash(session.memo) != latest.memo_hash
+
+
+def trim_label(meta: object) -> str | None:
+    """What was trimmed when the recording was imported (design §23), or None.
+
+    ``トリミング 0:12〜34:56（元は 45:00）``; only the number of files if several were trimmed or joined.
+    """
+    trims = meta.get("trims") if isinstance(meta, dict) else None
+    trims = [t for t in trims if isinstance(t, dict)] if isinstance(trims, list) else []
+    if not trims:
+        return None
+    if len(trims) > 1 or meta.get("joined"):  # type: ignore[union-attr]
+        return f"{len(trims)} ファイルをトリミング"
+    start, end, original = (trims[0].get(k) for k in ("start_ms", "end_ms", "original_ms"))
+    if type(start) is not int or type(end) is not int:
+        return None
+    label = f"トリミング {fmt_duration(start)}〜{fmt_duration(end)}"
+    return f"{label}（元は {fmt_duration(original)}）" if type(original) is int and original > 0 else label
 
 
 def speaker_names(speakers: list[Speaker]) -> dict[str, str]:

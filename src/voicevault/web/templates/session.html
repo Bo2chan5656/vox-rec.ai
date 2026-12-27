@@ -1,7 +1,8 @@
 {% extends "base.html" %}
+{% from "_memo.html" import memo_field %}
 {% set nav = "sessions" %}
 {% block title %}{{ session.title_display }} - VoiceVault{% endblock %}
-{% block head %}<link rel="stylesheet" href="{{ asset('speakers.css') }}">{% endblock %}
+{% block head %}<link rel="stylesheet" href="{{ asset('speakers.css') }}"><link rel="stylesheet" href="{{ asset('memo.css') }}">{% endblock %}
 {% block content %}
 <div id="session" data-sid="{{ session.id }}" data-offset-ms="{{ audio_offset_ms }}" data-active="{{ 'true' if jobs_active else 'false' }}" data-queue-kind="{{ queue.kind if queue else '' }}">
 
@@ -14,6 +15,7 @@
     <span>長さ {{ session.duration_ms | duration }}</span>
     <span>{{ session.input_label }}</span>
     {% if (source_count | default(0)) > 1 %}<span>{{ source_count }} ファイルをつなげた録音</span>{% endif %}
+    {% if trim_label | default(none) %}<span id="trim-label">{{ trim_label }}</span>{% endif %}
     <span id="session-status" class="badge st-{{ display_status }}">{{ display_label }}</span>
     <span class="badge ext-{{ session.external_scope }}" title="外部送信の範囲">{{ session.external_label }}</span>
   </p>
@@ -76,8 +78,12 @@
   {% set _lst = latest_summary_template | default(none) %}
   {% set _titles = template_titles | default({}) %}
   {% set _stale = _lst and _lst != session.template %}
-  <div id="summary-notice" class="notice" role="status" data-summary-template="{{ _lst or '' }}"{% if not _stale %} hidden{% endif %}>
-    <p>この要約は「<span id="notice-old">{{ _titles.get(_lst, _lst) if _lst else '' }}</span>」テンプレートで作られています。現在のテンプレートは「<span id="notice-new">{{ _titles.get(session.template, session.template) }}</span>」です。</p>
+  {% set _memo_stale = memo_stale | default(false) %}
+  <div id="summary-notice" class="notice" role="status" data-summary-template="{{ _lst or '' }}"{% if not _stale and not _memo_stale %} hidden{% endif %}>
+    <div class="notice-text">
+    <p id="notice-template"{% if not _stale %} hidden{% endif %}>この要約は「<span id="notice-old">{{ _titles.get(_lst, _lst) if _lst else '' }}</span>」テンプレートで作られています。現在のテンプレートは「<span id="notice-new">{{ _titles.get(session.template, session.template) }}</span>」です。</p>
+    <p id="notice-memo"{% if not _memo_stale %} hidden{% endif %}>この要約には、今のメモの内容が反映されていません。</p>
+    </div>
     <button type="button" id="resummarize-btn" class="btn btn-primary small-btn">「<span id="resummarize-title">{{ _titles.get(session.template, session.template) }}</span>」で要約し直す</button>
   </div>
   {% if summary %}
@@ -87,6 +93,21 @@
   {% else %}
   <p class="muted">要約はまだありません。</p>
   {% endif %}
+</section>
+
+<section class="card" id="memo-card" aria-labelledby="memo-title">
+  <h2 id="memo-title">メモ</h2>
+  <form id="memo-form" autocomplete="off">
+    {{ memo_field("memo", session.memo | default('', true), memo_max_store | default(20000), memo_max_summary | default(4000), rows=5) }}
+    <div class="row">
+      <button type="submit" id="memo-save" class="btn btn-primary" disabled>メモを保存</button>
+      <span id="memo-dirty" class="small" hidden>まだ保存していません</span>
+    </div>
+    <div id="results-notice" class="notice" role="status" hidden>
+      <p>新しい結果があります。</p>
+      <button type="button" id="results-reload" class="btn small-btn">更新して表示</button>
+    </div>
+  </form>
 </section>
 
 {% set _qa_msgs = qa_messages | default([]) %}
@@ -101,7 +122,7 @@
     <h2 id="qa-title">AI に質問</h2>
     <button type="button" id="qa-clear" class="btn small-btn"{% if not _qa_msgs %} hidden{% endif %}>履歴を消す</button>
   </div>
-  <p class="muted small">この録音の要約と文字起こしをもとに AI が答えます。答えの中の時刻を押すと、その位置から再生します。</p>
+  <p class="muted small">この録音の要約・文字起こし・メモをもとに AI が答えます。答えの中の時刻を押すと、その位置から再生します。</p>
   <p id="qa-empty" class="muted small"{% if _qa_msgs %} hidden{% endif %}>まだ質問はありません。</p>
   <ol id="qa-list" class="qa-list" aria-live="polite"{% if not _qa_msgs %} hidden{% endif %}>
     {% for m in _qa_msgs %}
@@ -133,7 +154,7 @@
       <button type="submit" id="qa-submit" class="btn btn-primary" disabled>質問する</button>
       <span class="muted small">Cmd/Ctrl + Enter でも送信できます</span>
     </div>
-    <p id="qa-colab-hint" class="notice small"{% if _qa_loc != 'colab' or not colab_enabled %} hidden{% endif %}>Colab を選ぶと、要約と文字起こしのテキストを Google Colab の VM に送ります。最初の質問は VM の準備に数分かかります。{% if _qa_idle | int > 0 %}最後の回答から{{ _qa_idle }}分たつと VM を自動で返します。{% else %}答えたあと、VM はすぐに返します。{% endif %}</p>
+    <p id="qa-colab-hint" class="notice small"{% if _qa_loc != 'colab' or not colab_enabled %} hidden{% endif %}>Colab を選ぶと、要約・文字起こし・メモのテキストを Google Colab の VM に送ります。最初の質問は VM の準備に数分かかります。{% if _qa_idle | int > 0 %}最後の回答から{{ _qa_idle }}分たつと VM を自動で返します。{% else %}答えたあと、VM はすぐに返します。{% endif %}</p>
   </form>
 </section>
 
@@ -297,4 +318,4 @@
 </div>
 {% endif %}
 {% endblock %}
-{% block scripts %}<script src="{{ asset('speakers.js') }}" defer></script><script src="{{ asset('session.js') }}" defer></script><script src="{{ asset('qa.js') }}" defer></script>{% endblock %}
+{% block scripts %}<script src="{{ asset('memo.js') }}" defer></script><script src="{{ asset('speakers.js') }}" defer></script><script src="{{ asset('session.js') }}" defer></script><script src="{{ asset('qa.js') }}" defer></script>{% endblock %}

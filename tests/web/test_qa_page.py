@@ -10,7 +10,7 @@ import pytest
 
 from voicevault import web
 
-HINT = "この録音の要約と文字起こしをもとに AI が答えます。答えの中の時刻を押すと、その位置から再生します。"
+HINT = "この録音の要約・文字起こし・メモをもとに AI が答えます。答えの中の時刻を押すと、その位置から再生します。"
 STATIC = Path(web.__file__).parent / "static"
 
 
@@ -85,7 +85,7 @@ def test_qa_card_data_attributes_and_colab_hint(client, populated, cfg):
     card = _tag(html, "qa-card")
     assert 'data-summarize-location="local"' in card
     assert 'data-default-location="' in card and 'data-idle-minutes="' in card
-    assert "Colab を選ぶと、要約と文字起こしのテキストを Google Colab の VM に送ります。" in html
+    assert "Colab を選ぶと、要約・文字起こし・メモのテキストを Google Colab の VM に送ります。" in html
     assert "最初の質問は VM の準備に数分かかります。" in html and "分たつと VM を自動で返します。" in html
 
     cfg.processing.preset = "colab-text"  # summarize runs on Colab -> no confirmation needed
@@ -150,7 +150,7 @@ def test_qa_js_never_inserts_model_output_as_html():
         "最初の質問は Colab の VM の準備に数分かかります。",
         "文字起こしが長いため、質問に関係しそうな部分だけを参照しました。",
         "この録音の質問と答えをすべて消します。よろしいですか？",
-        "この録音の要約と文字起こしのテキストを Google Colab に送って回答を作ります。よろしいですか？",
+        "この録音の要約・文字起こし・メモのテキストを Google Colab に送って回答を作ります。よろしいですか？",
     ):
         assert text in js
     assert "Colab の VM を使用中" in js and "ごろ自動で返却" in js

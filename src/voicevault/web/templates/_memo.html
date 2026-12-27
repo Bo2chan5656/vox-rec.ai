@@ -1,0 +1,13 @@
+{# The memo field (design §22), shared by the import form and the recording page. The script is memo.js. #}
+{% macro memo_field(id, value, max_store, max_summary, rows=4) %}
+<div class="memo-field" id="{{ id }}" data-max-store="{{ max_store }}" data-max-summary="{{ max_summary }}">
+  <p class="muted small" id="{{ id }}-help">参加者・議題・用語・重視してほしい点などを書いておくと、要約と「AI に質問」の参考にします。</p>
+  <textarea id="{{ id }}-text" class="memo-text" name="memo" rows="{{ rows }}" aria-label="メモ" aria-describedby="{{ id }}-help {{ id }}-count {{ id }}-note" placeholder="例：参加者は田中さんと佐藤さん。議題は新製品「ミライ」の価格。">{{ value }}</textarea>
+  <div class="memo-tools">
+    <button type="button" class="btn small-btn memo-load">テキストファイルを読み込む</button>
+    <input type="file" class="memo-file" multiple accept="text/*,.txt,.md,.markdown,.csv,.tsv,.srt,.vtt" hidden>
+    <span class="memo-count muted small" id="{{ id }}-count"></span>
+  </div>
+  <p class="memo-note small" id="{{ id }}-note" role="status"></p>
+</div>
+{% endmacro %}

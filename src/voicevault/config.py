@@ -188,6 +188,7 @@ class SummaryConfig(_Section):
     default_template: str = "general"
     templates_dir: ExpandedPath = Field(default=Path(f"{_DEFAULT_CONFIG_DIR}/templates"), validate_default=True)
     auto_title: bool = True
+    memo_max_chars: int = Field(default=4000, ge=0)  # part of the recording's memo sent with each request (0 = none)
 
 
 class QaConfig(_Section):
@@ -198,6 +199,7 @@ class QaConfig(_Section):
     max_question_chars: int = Field(default=2000, ge=1)
     history_turns: int = Field(default=3, ge=0)
     summary_max_chars: int = Field(default=4000, ge=0)
+    memo_max_chars: int = Field(default=3000, ge=0)  # part of the recording's memo in the prompt (0 = none)
 
 
 # --- processing / colab / misc ----------------------------------------------------------

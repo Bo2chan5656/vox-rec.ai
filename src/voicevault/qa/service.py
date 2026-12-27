@@ -3,7 +3,7 @@
 The web UI and ``voicevault ask`` call :func:`ask` (validates and stores a ``pending`` question) and
 start the runner, which owns the only Colab VM and answers questions before pipeline jobs with
 :func:`answer_pending`. LLM and Colab errors fail the question with a short Japanese message (no
-retries). Question, answer and prompt text are never logged: only ids, counts, lengths and modes.
+retries). Question, answer, memo and prompt text are never logged: only ids, counts, lengths and modes.
 """
 
 from __future__ import annotations
@@ -167,12 +167,14 @@ def answer_pending(
             history=history,
             summary_max_chars=cfg.qa.summary_max_chars,
             previous_question=history[-1][0] if history else None,
+            memo=session.memo,
+            memo_max_chars=cfg.qa.memo_max_chars,
         )
         log.info(
             "question %d (session %s): %s on %s, mode %s, ~%d/%d tokens, transcript %d chars, summary %d chars, "
-            "%d earlier turns",
+            "memo %d chars, %d earlier turns",
             qid, sid, model, location, prompt.context_mode, prompt.tokens, prompt.budget,
-            prompt.transcript_chars, prompt.summary_chars, prompt.history_turns,
+            prompt.transcript_chars, prompt.summary_chars, prompt.memo_chars, prompt.history_turns,
         )  # fmt: skip
         answer = guarded_chat(client, prompt.messages, cfg, "qa").strip()
         if not answer:

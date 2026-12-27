@@ -21,6 +21,12 @@ with the same instruction; if condensing does not shorten the notes, or the leve
 summary fails with an error that points at ``llm.num_ctx``. The final reduce call never carries the
 instruction.
 
+The recording's memo (design §22) is attached to every request in one place
+(:meth:`Summarizer._messages`): behind the user prompt, followed by what to do with it, so all the sizing
+above includes it. At most ``summary.memo_max_chars`` characters and
+half of the request budget are sent; when a small ``num_ctx`` would leave map-reduce no room to work, less.
+Without a memo the requests are exactly the ones described above. The title request never gets the memo.
+
 Runaway output (design §12 D2): every reply goes through :func:`guarded_chat`. Replies are capped by
 ``llm.max_output_tokens``; a reply cut by the cap is cleaned with :func:`collapse_repetition` and
 the call is retried once with a higher temperature and a stronger ``repeat_penalty``. When the retry
@@ -41,6 +47,7 @@ from typing import TYPE_CHECKING
 
 from voicevault.models import Segment, Session, Speaker, speaker_display
 from voicevault.summarize import llm
+from voicevault.summarize.memo import memo_hash, truncate_lines
 from voicevault.summarize.names import merge_pairs, with_merged_names
 from voicevault.summarize.repetition import collapse_repetition, repeated_lines
 from voicevault.summarize.templates import Template, TemplateNotFoundError, load_template, render
@@ -66,6 +73,22 @@ BLOCK_MAX_GAP_MS = 10_000
 TITLE_MAX_CHARS = 30
 RETRY_TEMPERATURE_STEP = 0.2  # a reply cut by the output cap is retried this much hotter (max 1.0)
 RETRY_REPEAT_PENALTY = 1.15
+# Map-reduce keeps at least this much room next to the memo: two partial notes of the smallest size.
+MEMO_BODY_RESERVE = 2 * (MIN_CHUNK_CHARS + NOTE_HEADER_CHARS)
+
+MEMO_HEADER = "--- 利用者のメモ（参考資料） ---"
+MEMO_END = "--- メモここまで ---"
+# What to do with the memo, written right behind it. Short and concrete on purpose: qwen3:8b ignored the memo when
+# it stood before the transcript, or when these rules were a list or in the system prompt (measured, design §22).
+MEMO_TASKS = {
+    "single": "上の文字起こしを、このメモに合わせて要約してください。",
+    "map": "上の文字起こしから、このメモに合わせて部分メモを作ってください。",
+    "reduce": "上の部分メモを、このメモに合わせて要約してください。",
+}
+MEMO_RULES = (
+    "メモに重視する点や書き方の希望があれば最優先で従い、固有名詞はメモの表記で書きます。"
+    "メモにしかない予定や事実は書きません。話者名は文字起こしのまま使います。"
+)
 
 _HEADING_RE = re.compile(r"^(#{1,6})([ \t]+\S.*)$")
 _FENCE_RE = re.compile(r"^\s*(```|~~~)")
@@ -283,6 +306,7 @@ class Summarizer:
         values: dict[str, str],
         *,
         progress: Callable[[float], None] | None = None,
+        memo: str | None = None,
     ) -> None:
         self.client = client
         self.cfg = cfg
@@ -295,6 +319,29 @@ class Summarizer:
         self.calls = 0
         self.chunks = 0
         self._done = 0.0
+        self._full_memo = (memo or "").strip()
+        self.memo = ""  # the part of the memo that every request carries
+        self._memo_cap = min(cfg.summary.memo_max_chars, self.max_request_tokens // 2)
+        self._set_memo(self._memo_cap)
+
+    # --- memo ---
+    def _set_memo(self, max_chars: int) -> None:
+        """Send the head of the memo, at most ``max_chars`` characters (0 or less: none of it)."""
+        self.memo = truncate_lines(self._full_memo, max_chars) if max_chars > 0 else ""
+
+    def _warn_if_memo_cut(self) -> None:
+        if self.memo != self._full_memo and self.cfg.summary.memo_max_chars > 0:
+            log.warning("summary memo is too long: sending %d of %d characters", len(self.memo), len(self._full_memo))
+
+    def _make_room_for_map_reduce(self) -> None:
+        """With a small ``num_ctx`` the memo could leave map-reduce no room to work: send less of it then,
+        so that a memo does not make a summary fail that would succeed without it."""
+        if not self.memo:
+            return
+        map_user = self._prompt(self.tpl.map, transcript="", part="00/00")
+        room = min(self.max_request_tokens - self.request_tokens(self._messages(map_user, "map")), self._reduce_limit())
+        if room < MEMO_BODY_RESERVE:
+            self._set_memo(len(self.memo) - (MEMO_BODY_RESERVE - room))
 
     # --- sizing ---
     @property
@@ -307,15 +354,22 @@ class Summarizer:
     def fits(self, messages: list[dict]) -> bool:
         return self.request_tokens(messages) <= self.max_request_tokens
 
-    def _messages(self, user: str) -> list[dict]:
-        return [{"role": "system", "content": self.system}, {"role": "user", "content": user}]
+    def _messages(self, user: str, stage: str = "single", extra: str = "") -> list[dict]:
+        """The request for ``user`` in ``stage`` (a key of :data:`MEMO_TASKS`); ``extra`` ends it.
+
+        The only place where the memo is attached.
+        """
+        if self.memo:
+            user = f"{user}\n\n{MEMO_HEADER}\n{self.memo}\n{MEMO_END}\n\n{MEMO_TASKS[stage]}{MEMO_RULES}"
+        return [{"role": "system", "content": self.system}, {"role": "user", "content": user + extra}]
 
     def _prompt(self, template: str, **extra: str) -> str:
         return render(template, {**self.values, **extra})
 
     def _body_limit(self, template: str, body_key: str) -> int:
-        """Largest body (chars) that keeps a request built from ``template`` within the context budget."""
-        overhead = self.request_tokens(self._messages(self._prompt(template, **{body_key: ""}, part="00/00")))
+        """Largest body (chars) that keeps a map request built from ``template`` within the context budget."""
+        user = self._prompt(template, **{body_key: ""}, part="00/00")
+        overhead = self.request_tokens(self._messages(user, "map"))
         return min(self.cfg.llm.chunk_chars, self.max_request_tokens - overhead)
 
     def _reduce_limit(self) -> int:
@@ -323,11 +377,11 @@ class Summarizer:
 
         Room for the length instruction of intermediate calls is kept, so one limit serves every reduce call.
         """
-        user = self._prompt(self.tpl.reduce, notes="", part="00/00") + _length_instruction(10**7)
-        return self.max_request_tokens - self.request_tokens(self._messages(user))
+        user = self._prompt(self.tpl.reduce, notes="", part="00/00")
+        messages = self._messages(user, "reduce", _length_instruction(10**7))
+        return self.max_request_tokens - self.request_tokens(messages)
 
-    def _chat(self, user: str, step: str) -> str:
-        messages = self._messages(user)
+    def _chat(self, messages: list[dict], step: str) -> str:
         if not self.fits(messages):  # defensive: callers size their input beforehand
             raise llm.LLMError(
                 "内部エラー: 要求が llm.num_ctx の上限を超えました。llm.num_ctx か llm.chunk_chars を調整してください。"
@@ -338,19 +392,25 @@ class Summarizer:
 
     # --- phases ---
     def run(self, transcript: str) -> str:
-        single = self._messages(self._prompt(self.tpl.single, transcript=transcript))
-        if len(transcript) <= self.cfg.llm.chunk_chars and self.fits(single):
-            self.progress(0.1)
-            out = self._chat(single[1]["content"], "single")
-            self.progress(0.95)
-            return out
+        short = len(transcript) <= self.cfg.llm.chunk_chars
+        single = self._prompt(self.tpl.single, transcript=transcript)
+        if short and self.fits(self._messages(single)):
+            return self._single(single)
 
+        self._make_room_for_map_reduce()
         limit = self._body_limit(self.tpl.map, "transcript")
+        if short and self._full_memo and min(limit, self._reduce_limit()) < MIN_CHUNK_CHARS:
+            # Only one request can work at this num_ctx: with as much of the memo as it leaves room for.
+            self._set_memo(self._memo_cap)
+            self._set_memo(len(self.memo) - (self.request_tokens(self._messages(single)) - self.max_request_tokens))
+            if self.fits(self._messages(single)):
+                return self._single(single)
         if limit < MIN_CHUNK_CHARS:
             raise llm.LLMError(
                 f"llm.num_ctx（{self.cfg.llm.num_ctx}）が小さすぎて、"
                 "文字起こしを分けて要約できません。num_ctx を増やしてください。"
             )
+        self._warn_if_memo_cut()
         chunks = split_lines(transcript, limit)
         self.chunks = len(chunks)
         notes = []
@@ -359,10 +419,17 @@ class Summarizer:
             self.progress(0.9 * i / (len(chunks) + 1))
         return self._reduce(notes)
 
+    def _single(self, user: str) -> str:
+        self._warn_if_memo_cut()
+        self.progress(0.1)
+        out = self._chat(self._messages(user), "single")
+        self.progress(0.95)
+        return out
+
     def _map(self, chunk: str, part: str) -> str:
-        user = self._prompt(self.tpl.map, transcript=chunk, part=part)
-        if self.fits(self._messages(user)):
-            return self._chat(user, f"map {part}")
+        messages = self._messages(self._prompt(self.tpl.map, transcript=chunk, part=part), "map")
+        if self.fits(messages):
+            return self._chat(messages, f"map {part}")
         if len(chunk) <= MIN_CHUNK_CHARS:
             raise llm.LLMError(
                 "llm.num_ctx が小さすぎて、文字起こしを分けて要約できません。num_ctx を増やしてください。"
@@ -381,7 +448,8 @@ class Summarizer:
         for _level in range(MAX_REDUCE_LEVELS):
             batches = _pack(notes, limit)
             if len(batches) == 1 and (len(notes) > 1 or len(notes[0]) <= limit):
-                out = self._chat(self._prompt(self.tpl.reduce, notes=_notes_text(batches[0])), "reduce")
+                user = self._prompt(self.tpl.reduce, notes=_notes_text(batches[0]))
+                out = self._chat(self._messages(user, "reduce"), "reduce")
                 self.progress(0.95)
                 return out
             if len(batches) < len(notes):  # intermediate level: merge each batch, shortened for the next level
@@ -404,7 +472,8 @@ class Summarizer:
 
     def _reduce_call(self, notes_text: str, target: int, step: str) -> str:
         """An intermediate reduce call: the reduce template plus the length instruction."""
-        return self._chat(self._prompt(self.tpl.reduce, notes=notes_text) + _length_instruction(target), step)
+        user = self._prompt(self.tpl.reduce, notes=notes_text)
+        return self._chat(self._messages(user, "reduce", _length_instruction(target)), step)
 
     def _condense(self, notes: list[str], limit: int) -> list[str] | None:
         """Shorten each note longer than its share of ``limit`` on its own; None when that cannot help.
@@ -471,9 +540,13 @@ def generate_summary(
     values: dict[str, str],
     *,
     progress: Callable[[float], None] | None = None,
+    memo: str | None = None,
 ) -> tuple[str, Summarizer]:
-    """Summarize ``transcript`` (map-reduce when long). Returns the Markdown and the runner (call stats)."""
-    s = Summarizer(client, cfg, tpl, values, progress=progress)
+    """Summarize ``transcript`` (map-reduce when long). Returns the Markdown and the runner (call stats).
+
+    ``memo`` is the recording's memo, given to the LLM as context (design §22).
+    """
+    s = Summarizer(client, cfg, tpl, values, progress=progress, memo=memo)
     return s.run(transcript), s
 
 
@@ -557,6 +630,9 @@ def summarize_session(
     transcript stores 「発話が検出されませんでした。」 without calling the LLM. With
     ``summary.auto_title`` a title (<= 30 chars) is generated when the session has none.
 
+    The session's memo, as read at the start, goes with every summary request and its hash is stored in
+    ``summaries.memo_hash`` (also for an empty transcript), so a later change of the memo can be shown.
+
     Colab (design §13.5): ``client`` replaces ``llm.make_client(run_cfg)``, ``location`` is stored in
     ``summaries.location`` and ``llm_overrides`` sets fields of ``run_cfg.llm`` (e.g. ``model``,
     ``num_ctx``) before ``model`` is applied.
@@ -589,6 +665,7 @@ def summarize_session(
         run_cfg.llm.model = model
     model_name = run_cfg.llm.model
 
+    memo = session.memo
     segments = repo.list_segments(session_id)
     speakers = repo.list_speakers(session_id)
     transcript = format_transcript(segments, speakers)
@@ -604,6 +681,7 @@ def summarize_session(
             location=location,
             markdown=EMPTY_SUMMARY,
             speaker_names=used_names,
+            memo_hash=memo_hash(memo),
         )
 
     if client is None:
@@ -611,7 +689,13 @@ def summarize_session(
     # One model load for all calls of this summary (map, reduce, title); unloaded at the end (JOB-04).
     with llm.keep_loaded(client):
         markdown, runner = generate_summary(
-            client, run_cfg, tpl, transcript, template_values(session, segments, speakers), progress=progress
+            client,
+            run_cfg,
+            tpl,
+            transcript,
+            template_values(session, segments, speakers),
+            progress=progress,
+            memo=memo,
         )
         markdown = demote_headings(markdown.strip())
         summary = repo.add_summary(
@@ -621,10 +705,13 @@ def summarize_session(
             location=location,
             markdown=markdown,
             speaker_names=used_names,
+            memo_hash=memo_hash(memo),
         )
         log.info(
-            "session %s: summary v%d (%d chars transcript, %d chunks, %d LLM calls, template=%s, model=%s)",
-            session_id, summary.version, len(transcript), runner.chunks, runner.calls, tpl.name, model_name,
+            "session %s: summary v%d (%d chars transcript, %d chars memo, %d chunks, %d LLM calls, template=%s, "
+            "model=%s)",
+            session_id, summary.version, len(transcript), len(memo or ""), runner.chunks, runner.calls, tpl.name,
+            model_name,
         )  # fmt: skip
 
         if run_cfg.summary.auto_title and not (session.title or "").strip():

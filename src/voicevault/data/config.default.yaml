@@ -87,6 +87,7 @@ summary:
   default_template: general      # general | meeting | lecture | 1on1 など
   templates_dir: ~/.config/voicevault/templates   # 利用者の要約テンプレート
   auto_title: true               # 要約からタイトルを自動で付ける
+  memo_max_chars: 4000           # 録音のメモのうち、要約のときに LLM に渡す最大文字数（超えたら行の境目で切る。0 なら渡さない）
 
 qa:                              # 録音への質問（録音のページの「AI に質問」・voicevault ask）
   keep_alive: 5m                 # Mac で答えたあと、モデルをメモリに残しておく時間（続けての質問で読み直さないため）
@@ -94,6 +95,7 @@ qa:                              # 録音への質問（録音のページの「
   max_question_chars: 2000       # 質問の最大文字数
   history_turns: 3               # プロンプトに含める、同じ録音の直近の質問と答えの組の数
   summary_max_chars: 4000        # プロンプトに含める要約の最大文字数（超えたら行の境目で切る）
+  memo_max_chars: 3000           # プロンプトに含めるメモの最大文字数（超えたら質問に関係しそうな部分を選ぶ。0 なら渡さない）
 
 processing:
   # 処理場所の既定。既定として Colab を使うには colab.enabled も true にする（録音ごとに明示的に Colab を選んだ場合は enabled が false でも Colab で処理する）

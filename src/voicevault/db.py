@@ -200,7 +200,13 @@ ALTER TABLE segments ADD COLUMN merged_from TEXT;
 """
 """Speakers merged into another one by the user, so that it can be undone (design §21)."""
 
-MIGRATIONS: list[str] = [_SCHEMA_V1, _SCHEMA_V2, _SCHEMA_V3, _SCHEMA_V4, _SCHEMA_V5, _SCHEMA_V6]
+_SCHEMA_V7 = """
+ALTER TABLE sessions ADD COLUMN memo TEXT;
+ALTER TABLE summaries ADD COLUMN memo_hash TEXT;
+"""
+"""The user's memo about a recording, and which memo a summary was made with (design §22)."""
+
+MIGRATIONS: list[str] = [_SCHEMA_V1, _SCHEMA_V2, _SCHEMA_V3, _SCHEMA_V4, _SCHEMA_V5, _SCHEMA_V6, _SCHEMA_V7]
 """MIGRATIONS[i] upgrades user_version i -> i+1. Append only; never edit a released entry."""
 
 SCHEMA_VERSION = len(MIGRATIONS)
@@ -868,11 +874,14 @@ class Repository:
         location: str = "local",
         markdown: str,
         speaker_names: dict[str, str] | None = None,
+        memo_hash: str | None = None,
     ) -> Summary:
         """Store a new summary version (1, 2, ...).
 
         ``speaker_names`` is the label -> name mapping used in the transcript the summary was made
         from; it lets renamed speakers be substituted when the summary is shown (design §18).
+        ``memo_hash`` is :func:`voicevault.summarize.memo.memo_hash` of the memo it was made with (None:
+        without a memo; design §22).
         """
         with self.transaction():
             version = self.conn.execute(
@@ -880,8 +889,8 @@ class Repository:
             ).fetchone()[0]
             cur = self.conn.execute(
                 """INSERT INTO summaries
-                   (session_id, version, template, model, location, markdown, created_at, speaker_names)
-                   VALUES (?,?,?,?,?,?,?,?)""",
+                   (session_id, version, template, model, location, markdown, created_at, speaker_names, memo_hash)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
                 (
                     sid,
                     version,
@@ -891,6 +900,7 @@ class Repository:
                     markdown,
                     now_iso(),
                     _dumps(dict(speaker_names)) if speaker_names is not None else None,
+                    memo_hash,
                 ),
             )
             row = self.conn.execute("SELECT * FROM summaries WHERE id = ?", (cur.lastrowid,)).fetchone()
