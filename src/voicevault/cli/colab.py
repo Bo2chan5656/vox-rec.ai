@@ -25,8 +25,8 @@ LOGIN_HINT = "ターミナルで colab usage を一度実行し、表示され�
 BUSY_MESSAGE = "処理中のため実行できません。処理が終わってからもう一度実行してください。"
 PRESET_LABELS = {
     "local": "local（すべて Mac で処理）",
-    "colab": "colab（文字起こし・話者分離・要約を Colab で処理。音声を Google Colab に送ります）",
-    "colab-text": "colab-text（要約だけ Colab で処理。テキストだけを送ります）",
+    "colab": "colab（文字起こし・話者分離・要約を Colab で処理。音声と録音のメモを Google Colab に送ります）",
+    "colab-text": "colab-text（要約だけ Colab で処理。テキスト（文字起こしとメモ）だけを送ります）",
 }
 
 
@@ -195,7 +195,8 @@ def register(app: typer.Typer) -> None:
         typer.echo(f"Colab を有効にしました（preset: {preset}）。")
         if preset == "colab":
             typer.echo(
-                "注意: 音声データが Google Colab の VM に送られます。送った記録は voicevault audit で確認できます。"
+                "注意: 音声データが Google Colab の VM に送られます（録音のメモがあれば、メモも送ります）。"
+                "送った記録は voicevault audit で確認できます。"
             )
         elif preset == "local":
             typer.echo(
@@ -203,7 +204,10 @@ def register(app: typer.Typer) -> None:
                 "voicevault process ID --location colab）以外は、何も送られず Mac で処理します。"
             )
         else:
-            typer.echo("注意: 要約のために文字起こしのテキストが Google Colab の VM に送られます（音声は送りません）。")
+            typer.echo(
+                "注意: 要約のために文字起こしと録音のメモのテキストが Google Colab の VM に送られます"
+                "（音声は送りません）。"
+            )
         info = inspect(cfg, _cli(cfg))
         _show(cfg, info)
         if info["problems"]:

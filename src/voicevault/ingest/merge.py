@@ -37,6 +37,18 @@ class Prepared:
     start: datetime  # aware, local
     info: AudioInfo
     start_source: str = "filename"  # bext | filename | ffprobe | mtime | now
+    original: Path | None = None  # the user's file, if ``path`` is a trimmed copy of it (design §23)
+    trim: dict | None = None  # its entry in the session's ``meta["trims"]``
+
+    @property
+    def source(self) -> Path:
+        """The file the user chose."""
+        return self.original or self.path
+
+    @property
+    def name(self) -> str:
+        """The name to show, to store and to sort by."""
+        return self.source.name
 
 
 def _place(prev_end_ms: int, offset_ms: int) -> int:
@@ -111,12 +123,12 @@ def join_order(items: list[Prepared]) -> tuple[list[Prepared], str]:
       order) and placed back to back (copies with adjusted ``start``); no overlap / gap checks.
     """
     if all(p.start_source in RELIABLE_START_SOURCES for p in items):
-        ordered = sorted(items, key=lambda p: (p.start, natural_key(p.path.name)))
+        ordered = sorted(items, key=lambda p: (p.start, natural_key(p.name)))
         for prev, nxt in itertools.pairwise(ordered):
             prev_end = prev.start + timedelta(milliseconds=prev.info.duration_ms)
             if nxt.start < prev_end - timedelta(seconds=JOIN_OVERLAP_TOLERANCE_S):
                 raise JoinError(
-                    f"「{prev.path.name}」と「{nxt.path.name}」は録音時間が重なっています。"
+                    f"「{prev.name}」と「{nxt.name}」は録音時間が重なっています。"
                     "同じ録音の別バージョン（_orig など）や、別のマイクで同時に録ったファイルは1つにまとめられません。"
                     "続けて録ったファイルだけを選ぶか、まとめずに取り込んでください。"
                 )
@@ -124,11 +136,11 @@ def join_order(items: list[Prepared]) -> tuple[list[Prepared], str]:
             if gap_s > JOIN_MAX_GAP_S:
                 hours, minutes = divmod(int(gap_s // 60), 60)
                 raise JoinError(
-                    f"「{prev.path.name}」と「{nxt.path.name}」の間が約{hours}時間{minutes}分空いています。"
+                    f"「{prev.name}」と「{nxt.name}」の間が約{hours}時間{minutes}分空いています。"
                     "別の録音の可能性があるため、まとめずに取り込んでください。"
                 )
         return ordered, "time"
-    ordered = sorted(items, key=lambda p: natural_key(p.path.name))
+    ordered = sorted(items, key=lambda p: natural_key(p.name))
     out: list[Prepared] = []
     t = ordered[0].start
     for p in ordered:
@@ -157,13 +169,16 @@ def write_session(
     meta: dict | None = None,
     template: str | None = None,
     locations: dict[str, str] | None = None,
+    memo: str | None = None,
 ) -> str:
     """Copy (verified) all files of ``group`` into a new session's ``source/`` and register it.
 
     The DB rows (session, source files, jobs if ``auto_process``) are written in one
     transaction; on any failure the copied files are removed and nothing is registered.
     ``template`` (default: ``cfg.summary.default_template``) and ``locations`` (per-session 処理場所, stored
-    before the jobs are enqueued) are optional. Never starts a runner. Returns the session ID.
+    before the jobs are enqueued) are optional; so is ``memo`` (normalized), stored in the same transaction
+    so that a runner picking the session up at once already sees it. Never starts a runner. Returns the
+    session ID.
     """
     offsets, duration_ms, gaps = layout(group)
     start = group[0].start
@@ -193,7 +208,7 @@ def write_session(
                     seq=i,
                     path=paths.rel(dest),
                     sha256=item.sha256,
-                    original_path=str(item.path),
+                    original_path=str(item.source),
                     device_id=input_device,
                     recorded_at=to_iso(item.start),
                     offset_ms=offsets[i],
@@ -207,6 +222,8 @@ def write_session(
             )
             if locations:
                 repo.update_session(sid, locations=dict(locations))
+            if memo:
+                repo.update_session(sid, memo=memo)
             if cfg.input.import_.auto_process:
                 from voicevault.jobs.queue import enqueue_session
 

@@ -191,40 +191,127 @@
       $("#session-title").textContent = data.session.title_display;
       document.title = data.session.title_display + " - VoiceVault";
       const saved = (data.session && data.session.template) || body.template;
-      const stale = updateNotice(saved);
+      const stale = updateNotice(saved, memoStale);
       toast(stale ? "保存しました。今の要約に反映するには「要約し直す」を押してください。" : "保存しました。");
     }
   });
 
-  /* ---------------------------------------------------------------- summary template notice */
+  /* ---------------------------------------------------------------- notice: the summary is out of date */
   const notice = $("#summary-notice");
   let currentTemplate = edit.elements.template.value;
+  let memoStale = !$("#notice-memo").hidden;
 
   function templateTitle(name) {
     const opt = Array.from(edit.elements.template.options).find((o) => o.value === name);
     return opt ? opt.textContent : name;
   }
 
-  /* Show the notice when the latest summary was made with another template than ``name``; returns true if so. */
-  function updateNotice(name) {
+  /* Show the notice when the latest summary was made with another template than ``name`` (returns true if so)
+     or with another memo. */
+  function updateNotice(name, memoIsStale) {
     currentTemplate = name;
+    memoStale = memoIsStale;
     const summaryTemplate = notice ? notice.dataset.summaryTemplate : "";
     const stale = Boolean(summaryTemplate) && summaryTemplate !== name;
     const sel = $("#summarize-form").elements.template;
     if (Array.from(sel.options).some((o) => o.value === name)) sel.value = name;
     if (!notice) return stale;
-    notice.hidden = !stale;
+    notice.hidden = !stale && !memoStale;
+    $("#notice-template").hidden = !stale;
+    $("#notice-memo").hidden = !memoStale;
     if (stale) {
       $("#notice-old").textContent = templateTitle(summaryTemplate);
       $("#notice-new").textContent = templateTitle(name);
-      $("#resummarize-title").textContent = templateTitle(name);
     }
+    $("#resummarize-title").textContent = templateTitle(name);
     return stale;
   }
 
+  /* ---------------------------------------------------------------- memo (design §22) */
+  const memoSave = $("#memo-save");
+  let savedMemo = window.VV.memo.normalize($("#memo-text").defaultValue);
+  let savingMemo = false;
+  let leaving = false; // the recording was deleted: nothing to keep any more
+  let memo = null;
+  memo = window.VV.memo.attach($("#memo"), showMemoState); // already calls showMemoState once
+
+  function memoDirty() {
+    return !leaving && window.VV.memo.normalize($("#memo-text").value) !== savedMemo;
+  }
+  function showMemoState() {
+    const dirty = memoDirty();
+    $("#memo-dirty").hidden = !dirty;
+    memoSave.disabled = !dirty || savingMemo || (memo !== null && memo.tooLong());
+  }
+
+  /* What the saved memo is good for now, for the toast. */
+  function memoMessage() {
+    const step = document.querySelector('#jobs li[data-step="summarize"]');
+    const state = step ? step.dataset.state : "";
+    if (root.dataset.active === "true" && state === "running") {
+      return "メモを保存しました。作成中の要約には反映されないことがあります。";
+    }
+    if (root.dataset.active === "true" && (state === "pending" || state === "waiting_colab")) {
+      return "メモを保存しました。これから作る要約に反映します。";
+    }
+    if (memoStale) return "メモを保存しました。今の要約に反映するには「要約し直す」を押してください。";
+    if (!$("#summary-body") && savedMemo) return "メモを保存しました。要約を作るときに使います。";
+    return "メモを保存しました。";
+  }
+
+  async function saveMemo() {
+    if (savingMemo) return false;
+    if (memo.tooLong()) {
+      memo.focus();
+      toast("メモが長すぎます。短くしてください。", "error");
+      return false;
+    }
+    const text = memo.value();
+    savingMemo = true;
+    showMemoState();
+    const data = await run(api("PATCH", base, { memo: text || null }));
+    savingMemo = false;
+    if (data) {
+      savedMemo = text; // typing may have gone on: that part is still unsaved
+      updateNotice(currentTemplate, Boolean(data.memo_stale));
+      toast(memoMessage());
+    }
+    showMemoState();
+    return Boolean(data);
+  }
+
+  $("#memo-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    if (memoDirty()) saveMemo();
+  });
+
+  /* Before work that makes a summary: it would use the saved memo, not the one on the screen. */
+  async function memoReady() {
+    if (!memoDirty()) return true;
+    if (!window.confirm("保存していないメモがあります。メモを保存してから始めますか？")) return false;
+    return saveMemo();
+  }
+
+  window.addEventListener("beforeunload", (e) => {
+    if (!memoDirty()) return;
+    e.preventDefault();
+    e.returnValue = "";
+  });
+
+  /* New results: load the page again, unless that would throw away an unsaved memo. */
+  function showResults() {
+    if (!memoDirty()) {
+      window.location.reload();
+      return;
+    }
+    $("#results-notice").hidden = false;
+    toast("新しい結果があります。メモを保存してから更新してください。");
+  }
+  $("#results-reload").addEventListener("click", () => window.location.reload());
+
   /* ---------------------------------------------------------------- processing actions */
-  const CONFIRM_AUDIO = "この録音の音声を Google Colab に送って処理します。よろしいですか？";
-  const CONFIRM_TEXT = "文字起こしの本文を Google Colab に送って要約します。よろしいですか？";
+  const CONFIRM_AUDIO = "この録音の音声とメモを Google Colab に送って処理します。よろしいですか？";
+  const CONFIRM_TEXT = "文字起こしの本文とメモを Google Colab に送って要約します。よろしいですか？";
 
   /* Show the effective locations (as the server resolved them) in the badge, the note and the selects. */
   async function refreshLocations() {
@@ -264,6 +351,7 @@
     return startAction(form.elements.location.value, path, body, message, confirmText);
   }
   async function startAction(location, path, body, message, confirmText) {
+    if (!(await memoReady())) return; // every action ends with a summary
     if (location === "colab" && !window.confirm(confirmText)) return;
     if (location) body.location = location;
     const data = await run(api("POST", base + path, body));
@@ -340,7 +428,9 @@
   $("#delete-btn").addEventListener("click", async () => {
     if (!window.confirm("この録音を削除します（音声ファイルも消えます）。元に戻せません。よろしいですか？")) return;
     const data = await run(api("DELETE", base), "削除しました。");
-    if (data) window.location.href = "/";
+    if (!data) return;
+    leaving = true;
+    window.location.href = "/";
   });
 
   /* ---------------------------------------------------------------- cut */
@@ -440,7 +530,7 @@
       root.dataset.active = data.active ? "true" : "false";
       if (data.active) again = true;
       else if (wasActive) {
-        if (reloadWhenDone) window.location.reload(); // new transcript / summary are ready
+        if (reloadWhenDone) showResults(); // new transcript / summary are ready
         else queueChanged();
       }
     } catch (e) {

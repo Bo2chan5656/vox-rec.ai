@@ -15,6 +15,23 @@ def _spawn_runner() -> None:
     spawn_background_runner()
 
 
+def _fail(message: str) -> typer.Exit:
+    typer.echo(message, err=True)
+    return typer.Exit(2)
+
+
+def _elapsed_ms(option: str, spec: str) -> int:
+    from voicevault.ingest.cut import parse_elapsed
+
+    try:
+        ms = parse_elapsed(spec)
+    except ValueError as e:
+        raise _fail(f"{option}: {e}") from None
+    if ms is None:
+        raise _fail(f"{option}: 時間の形式が正しくありません: {spec}（例: 12:30、1:02:03）")
+    return ms
+
+
 def register(app: typer.Typer) -> None:
     @app.command("ingest")
     def ingest(
@@ -83,10 +100,35 @@ def register(app: typer.Typer) -> None:
                 help="複数のファイルを1つの録音としてまとめます（30分ごとに分かれた録音など）。録音時刻の順につなげます。",
             ),
         ] = False,
+        from_: Annotated[
+            str | None,
+            typer.Option(
+                "--from",
+                help="この位置から取り込みます（12:30、1:02:03 など、先頭からの経過時間）。"
+                "ファイルが1つのときだけ使えます。",
+            ),
+        ] = None,
+        to: Annotated[
+            str | None,
+            typer.Option("--to", help="この位置まで取り込みます。--from と同じ書き方です。片方だけでも使えます。"),
+        ] = None,
+        memo: Annotated[
+            str | None,
+            typer.Option(
+                "--memo",
+                help="録音のメモ（議題・参加者・用語など）。要約と質問のときに参考資料として使います。"
+                "要約を Colab で処理するときは、メモも Colab に送られます。",
+            ),
+        ] = None,
+        memo_file: Annotated[
+            Path | None, typer.Option("--memo-file", help="メモにするテキストファイル（txt・md など）。")
+        ] = None,
     ) -> None:
         """音声ファイルを取り込みます。"""
+        from voicevault.ingest.trim import TO_END_MS, Trim, TrimError, check_trim
         from voicevault.ingest.upload import import_files
         from voicevault.jobs.locations import locations_for_choice
+        from voicevault.summarize.memo import normalize_memo, read_memo_file
         from voicevault.summarize.templates import list_templates
 
         try:
@@ -94,6 +136,28 @@ def register(app: typer.Typer) -> None:
         except ValueError:
             typer.echo("--location には local・colab・colab-text のいずれかを指定してください。", err=True)
             raise typer.Exit(2) from None
+        trims: dict[int, Trim] = {}
+        if from_ is not None or to is not None:
+            if len(files) != 1:
+                raise _fail("--from と --to は、ファイルが1つのときだけ使えます。")
+            if move:
+                raise _fail("--from・--to と --move は同時に使えません（範囲の外の音声が失われるため）。")
+            trim = Trim(
+                0 if from_ is None else _elapsed_ms("--from", from_),
+                TO_END_MS if to is None else _elapsed_ms("--to", to),
+            )
+            if trim.end_ms <= trim.start_ms:
+                try:
+                    check_trim(trim, 0)
+                except TrimError as e:
+                    raise _fail(str(e)) from None
+            trims[0] = trim
+        if memo is not None and memo_file is not None:
+            raise _fail("--memo と --memo-file は同時に使えません。")
+        try:
+            memo = normalize_memo(read_memo_file(memo_file) if memo_file is not None else memo)
+        except ValueError as e:
+            raise _fail(str(e)) from None
         cfg = load_cfg()
         if template is not None:
             template = template.strip() or None
@@ -125,6 +189,8 @@ def register(app: typer.Typer) -> None:
                     locations=locations,
                     join=join,
                     notices=notices,
+                    trims=trims,
+                    memo=memo,
                 )
             except ValueError as e:  # join: an unreadable part, overlapping or far-apart files (JoinError)
                 typer.echo(str(e), err=True)

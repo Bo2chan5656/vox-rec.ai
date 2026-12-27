@@ -1,9 +1,14 @@
 """The prompt for a question about one recording (design §17). Pure functions: no DB, no LLM, no logging.
 
-The user message is: recording info -> ``--- 要約 ---`` -> ``--- 文字起こし ---`` -> ``--- これまでのやり取り ---``
--> ``--- 質問 ---``. Everything has to fit the same budget as a summary request
+The user message is: recording info -> ``--- 利用者のメモ ---`` -> ``--- 要約 ---`` -> ``--- 文字起こし ---``
+-> ``--- これまでのやり取り ---`` -> ``--- 質問 ---``. Everything has to fit the same budget as a summary request
 (``int(num_ctx * CTX_FILL) - OUTPUT_RESERVE`` tokens, 1 character = 1 token). Priority when it does not
-fit: question > transcript (at least :data:`MIN_TRANSCRIPT_CHARS` kept) > summary > earlier turns.
+fit: question > transcript (at least :data:`MIN_TRANSCRIPT_CHARS` kept) > memo > summary > earlier turns.
+
+The memo (design §22) is the user's own text about the recording. It is reference material, not something
+that was said: when it is included, :data:`MEMO_SYSTEM` is added to the system prompt. A memo longer than
+``memo_max_chars`` or the room left is reduced to an excerpt in the same way as a transcript. A memo alone
+is not material to answer from.
 
 A transcript that does not fit whole is replaced by an excerpt: consecutive lines are grouped into
 windows of about :data:`WINDOW_CHARS` characters, scored with BM25 against the question (and the
@@ -22,6 +27,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
+from voicevault.summarize.memo import TRUNCATED_MARK, truncate_lines
 from voicevault.summarize.summarize import (
     CTX_FILL,
     MESSAGE_OVERHEAD,
@@ -42,13 +48,18 @@ SYSTEM_PROMPT = (
     "根拠にした発言の時刻を [HH:MM:SS] の形で示してください。"
     "資料から分からないことは推測せず、「この録音からは分かりません」と答えてください。"
 )
+MEMO_SYSTEM = (
+    "このほかに「利用者のメモ」も根拠にできます。メモは録音した人が書いた参考資料で、録音で話された内容ではありません。"
+    "固有名詞や用語の表記はメモを優先してください。"
+    "メモを根拠にしたことには「（メモより）」と書き、録音で話されたこととして答えないでください。"
+)
 INFO_HEADER = "--- 録音の情報 ---"
+MEMO_HEADER = "--- 利用者のメモ ---"
 SUMMARY_HEADER = "--- 要約 ---"
 TRANSCRIPT_HEADER = "--- 文字起こし ---"
 HISTORY_HEADER = "--- これまでのやり取り ---"
 QUESTION_HEADER = "--- 質問 ---"
 EXCERPT_NOTE = "（文字起こしが長いため、質問に関係しそうな部分だけを時刻順に抜き出しています。… は省略した部分です）"
-TRUNCATED_MARK = "…（以下省略）"
 GAP = "…"
 
 MIN_TRANSCRIPT_CHARS = 2000
@@ -79,6 +90,7 @@ class QaPrompt:
     transcript_chars: int  # characters of transcript text in the prompt (0 for summary_only)
     summary_chars: int  # characters of summary text in the prompt
     history_turns: int  # earlier question/answer pairs in the prompt
+    memo_chars: int = 0  # characters of memo text in the prompt
 
 
 # --- sizing ----------------------------------------------------------------------------------------
@@ -95,27 +107,6 @@ def request_tokens(messages: Sequence[dict]) -> int:
 
 def _section_cost(header: str, body: str) -> int:
     return len(header) + 1 + len(body) + len(SECTION_SEP)
-
-
-def truncate_lines(text: str, max_chars: int, *, mark: str = TRUNCATED_MARK) -> str:
-    """``text`` cut at a line boundary so that the result (with ``mark`` on its own line) has at most
-    ``max_chars`` characters. A first line that alone is too long is cut inside the line."""
-    if len(text) <= max_chars:
-        return text
-    room = max_chars - len(mark) - 1
-    if room <= 0:
-        return ""
-    kept: list[str] = []
-    size = 0
-    for line in text.split("\n"):
-        add = len(line) + (1 if kept else 0)
-        if size + add > room:
-            break
-        kept.append(line)
-        size += add
-    if not kept or not "".join(kept).strip():
-        return text[:room].rstrip() + "\n" + mark
-    return "\n".join(kept).rstrip() + "\n" + mark
 
 
 # --- inputs ----------------------------------------------------------------------------------------
@@ -276,8 +267,12 @@ def _head_lines(text: str, max_chars: int) -> str:
 # --- the prompt --------------------------------------------------------------------------------------
 
 
-def _user_message(info: str, summary: str, transcript: str, excerpt: bool, history: list[str], question: str) -> str:
+def _user_message(
+    info: str, memo: str, summary: str, transcript: str, excerpt: bool, history: list[str], question: str
+) -> str:
     parts = [info]
+    if memo:
+        parts.append(f"{MEMO_HEADER}\n{memo}")
     if summary:
         parts.append(f"{SUMMARY_HEADER}\n{summary}")
     if transcript:
@@ -299,17 +294,22 @@ def build_prompt(
     history: Sequence[tuple[str, str]] = (),
     summary_max_chars: int = 4000,
     previous_question: str | None = None,
+    memo: str | None = None,
+    memo_max_chars: int = 3000,
 ) -> QaPrompt:
     """Messages for one question (see the module docstring).
 
     ``transcript`` is :func:`~voicevault.summarize.summarize.format_transcript` output, ``summary`` the
-    latest summary's Markdown, ``info`` :func:`session_info`, ``history`` :func:`history_pairs`.
+    latest summary's Markdown, ``info`` :func:`session_info`, ``history`` :func:`history_pairs`, ``memo``
+    the recording's memo (at most ``memo_max_chars`` characters of it are used; 0 = none).
     Raises ``ValueError`` (:data:`MSG_NO_MATERIAL`) without transcript and summary and
     :class:`PromptTooLarge` when ``num_ctx`` leaves no room for the material.
     """
     question = question.strip()
     transcript = transcript.strip()
     summary_text = (summary or "").strip()
+    memo_text = (memo or "").strip()
+    query = question if not previous_question else f"{question}\n{previous_question}"
     if not transcript and not summary_text:
         raise ValueError(MSG_NO_MATERIAL)
     if summary_text and summary_max_chars >= 0:
@@ -319,7 +319,7 @@ def build_prompt(
     base = request_tokens(
         [
             {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": _user_message(info, "", "", False, [], question)},
+            {"role": "user", "content": _user_message(info, "", "", "", False, [], question)},
         ]
     )
     avail = budget - base
@@ -333,6 +333,16 @@ def build_prompt(
 
     reserve = min(len(transcript), MIN_TRANSCRIPT_CHARS, avail) if transcript else 0
     rest = avail - reserve
+
+    memo_part = ""
+    if memo_text and memo_max_chars > 0:
+        room = min(rest - _section_cost(MEMO_HEADER, "") - len(MEMO_SYSTEM), memo_max_chars)
+        if len(memo_text) <= room:
+            memo_part = memo_text
+        elif room >= MIN_SECTION_BODY:
+            memo_part = select_excerpt(memo_text, query, room)
+        if memo_part:
+            rest -= _section_cost(MEMO_HEADER, memo_part) + len(MEMO_SYSTEM)
 
     summary_part = ""
     if summary_text:
@@ -363,11 +373,11 @@ def build_prompt(
             transcript_part = transcript
         else:
             excerpt = True
-            query = question if not previous_question else f"{question}\n{previous_question}"
             transcript_part = select_excerpt(transcript, query, t_budget)
 
-    user = _user_message(info, summary_part, transcript_part, excerpt, history_items, question)
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user}]
+    user = _user_message(info, memo_part, summary_part, transcript_part, excerpt, history_items, question)
+    system = SYSTEM_PROMPT + MEMO_SYSTEM if memo_part else SYSTEM_PROMPT
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
     mode: ContextMode = "summary_only" if not transcript else ("excerpt" if excerpt else "full")
     return QaPrompt(
         messages=messages,
@@ -377,13 +387,17 @@ def build_prompt(
         transcript_chars=len(transcript_part),
         summary_chars=len(summary_part),
         history_turns=len(history_items),
+        memo_chars=len(memo_part),
     )
 
 
 __all__ = [
+    "MEMO_HEADER",
+    "MEMO_SYSTEM",
     "MIN_TRANSCRIPT_CHARS",
     "MSG_NO_MATERIAL",
     "SYSTEM_PROMPT",
+    "TRUNCATED_MARK",
     "WINDOW_CHARS",
     "PromptTooLarge",
     "QaPrompt",

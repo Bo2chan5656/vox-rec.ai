@@ -15,7 +15,7 @@
   const EXCERPT_NOTE = "文字起こしが長いため、質問に関係しそうな部分だけを参照しました。";
   const COLAB_WAIT_NOTE = "最初の質問は Colab の VM の準備に数分かかります。";
   const CONFIRM_COLAB =
-    "この録音の要約と文字起こしのテキストを Google Colab に送って回答を作ります。よろしいですか？";
+    "この録音の要約・文字起こし・メモのテキストを Google Colab に送って回答を作ります。よろしいですか？";
   const CONFIRM_CLEAR = "この録音の質問と答えをすべて消します。よろしいですか？";
 
   const el = {

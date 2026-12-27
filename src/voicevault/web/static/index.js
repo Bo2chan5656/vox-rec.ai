@@ -1,5 +1,6 @@
 "use strict";
 /* Home page: drag-and-drop / file-picker upload (IN-07; choose files, then template/category/location, then start)
+   with an optional memo (design §22) and a trimmed range per file (design §23),
    and the 「過去の要約」 list (design §19): filters, categories and periodic refresh. */
 (function () {
   const { $, api, toast } = window.VV;
@@ -15,28 +16,44 @@
   const joinRow = $("#upload-join-row");
   const joinHint = $("#upload-join-hint");
   const joinBox = $("#upload-join");
-  const CONFIRM_AUDIO = "この録音の音声を Google Colab に送って処理します。よろしいですか？";
+  const CONFIRM_AUDIO = "この録音の音声とメモを Google Colab に送って処理します。よろしいですか？";
   const uploadCategory = $("#upload-category");
   let uploading = false;
-  let pending = [];
+  let pending = []; // {file, editor}, in the order of the list
+  const memoBox = $("#upload-memo-box");
+  const memoState = $("#upload-memo-state");
+  const memo = window.VV.memo.attach($("#upload-memo"), showMemoState);
   let categoryChosen = false; // the user picked the upload category: do not follow the filter any more
+
+  /* A closed memo box must not hide that there is a memo. */
+  function showMemoState() {
+    memoState.textContent = $("#upload-memo-text").value.trim() ? "：入力あり" : "";
+  }
 
   /* Step 1: remember the chosen files; nothing is sent until 「取り込んで処理を開始」. */
   function setPending(fileList) {
     if (uploading) return;
     const files = Array.from(fileList || []);
     if (!files.length) return;
-    pending = files;
+    dropPending();
+    pending = files.map((file) => {
+      const li = document.createElement("li");
+      li.className = "pending-file";
+      pendingList.append(li);
+      return { file, editor: window.VV.trim.attach(file, li) };
+    });
     renderPending();
   }
 
-  function renderPending() {
+  function dropPending() {
+    pending.forEach((p) => p.editor.destroy());
+    pending = [];
     pendingList.replaceChildren();
-    pending.forEach((f) => {
-      const li = document.createElement("li");
-      li.textContent = f.name;
-      pendingList.append(li);
-    });
+  }
+
+  function renderPending() {
+    pending.forEach((p) => p.editor.setDisabled(uploading));
+    memo.setDisabled(uploading);
     pendingBox.hidden = pending.length === 0;
     const multi = pending.length >= 2;
     joinRow.hidden = !multi;
@@ -54,15 +71,25 @@
   }
 
   function clearPending() {
-    pending = [];
+    dropPending();
     input.value = "";
     renderPending();
   }
 
-  /* Step 2: upload with the chosen title / template / location. */
+  /* Step 2: upload with the chosen title / template / location / memo and the trimmed ranges. */
   function upload() {
-    const files = pending.slice();
+    const files = pending.map((p) => p.file);
     if (!files.length || uploading) return;
+    if (pending.some((p) => !p.editor.check())) {
+      toast("トリミングの時刻を直してください。", "error");
+      return;
+    }
+    if (memo.tooLong()) {
+      memoBox.open = true;
+      memo.focus();
+      toast("メモが長すぎます。短くしてください。", "error");
+      return;
+    }
     const location = $("#upload-location").value;
     if (location === "colab" && !window.confirm(CONFIRM_AUDIO)) return;
     const form = new FormData();
@@ -73,6 +100,10 @@
     form.append("location", location);
     if (uploadCategory.value) form.append("category", uploadCategory.value);
     if (files.length >= 2 && joinBox.checked) form.append("join", "1");
+    if (memo.value()) form.append("memo", memo.value());
+    // ``index`` is the position in ``files``; files used as a whole are left out.
+    const trims = pending.map((p, index) => ({ index, ...p.editor.trim() })).filter((t) => "start_ms" in t);
+    if (trims.length) form.append("trims", JSON.stringify(trims));
 
     uploading = true;
     renderPending();
@@ -84,6 +115,10 @@
     xhr.setRequestHeader("X-VoiceVault", "1");
     xhr.upload.addEventListener("progress", (e) => {
       if (e.lengthComputable) progress.value = (e.loaded / e.total) * 100;
+    });
+    xhr.upload.addEventListener("load", () => {
+      progress.removeAttribute("value"); // everything is sent; the server cuts and copies the files now
+      msg.textContent = "取り込んでいます…";
     });
     xhr.addEventListener("load", () => {
       uploading = false;
@@ -118,6 +153,10 @@
         joinBox.checked = true;
         renderPending();
         $("#upload-title").value = "";
+        if (n) {
+          memo.clear(); // kept when nothing was imported: it is not stored anywhere yet
+          memoBox.open = false;
+        }
         categoryChosen = false;
         refresh({ force: true });
         document.dispatchEvent(new CustomEvent("vv:queue-refresh")); // show the new work in the header at once

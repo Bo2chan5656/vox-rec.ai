@@ -1,0 +1,25 @@
+/* The memo field on the import form and the recording page (design §22). Tokens come from style.css. */
+.memo-field { display: grid; gap: 6px; min-width: 0; }
+.memo-field p { margin: 0; }
+.memo-text {
+  width: 100%; font: inherit; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg);
+  color: var(--fg); resize: vertical; min-height: 4.5em; max-height: 60vh;
+}
+.memo-text:disabled { opacity: .6; }
+.memo-tools { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; }
+.memo-count { font-variant-numeric: tabular-nums; }
+.memo-note { color: var(--warn); }
+.memo-note:empty { display: none; }
+.memo-field.over .memo-count, .memo-field.over .memo-note { color: var(--danger); font-weight: 700; }
+
+/* import form */
+.memo-box > summary { cursor: pointer; font-size: .9rem; color: var(--accent); width: fit-content; }
+.memo-box[open] > summary { margin-bottom: 6px; }
+
+/* recording page */
+#memo-form { display: grid; gap: 10px; }
+#memo-form .row { align-items: center; }
+#memo-form .notice { margin: 0; }
+#memo-dirty { color: var(--warn); }
+.notice-text { display: grid; gap: 4px; min-width: 0; }
+.notice-text p[hidden] { display: none; }

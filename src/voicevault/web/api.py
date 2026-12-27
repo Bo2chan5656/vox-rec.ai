@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import mimetypes
 import re
@@ -16,11 +17,14 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 from starlette.datastructures import UploadFile
+from starlette.requests import ClientDisconnect
 
+from voicevault.audio import AudioProbeError
 from voicevault.config import Config
 from voicevault.db import Repository
 from voicevault.export import markdown as export_markdown
 from voicevault.ingest import cut as ingest_cut
+from voicevault.ingest import trim as ingest_trim
 from voicevault.ingest import upload as ingest_upload
 from voicevault.jobs import control
 from voicevault.jobs.locations import COLAB_STEPS, locations_for_choice
@@ -29,6 +33,7 @@ from voicevault.jobs.queue import enqueue_session
 from voicevault.jobs.spawn import spawn_background_runner
 from voicevault.models import JobState, SessionStatus, Step
 from voicevault.recorder import client as recorder_client
+from voicevault.summarize.memo import normalize_memo
 from voicevault.summarize.names import summary_text
 from voicevault.web.deps import (
     cfg_of,
@@ -44,6 +49,7 @@ from voicevault.web.render import (
     job_dict,
     jobs_active,
     jobs_stoppable,
+    memo_stale,
     merged_speakers_list,
     queue_item_dict,
     segment_dict,
@@ -60,6 +66,7 @@ log = logging.getLogger("voicevault.web.api")
 router = APIRouter(prefix="/api")
 
 UPLOAD_CHUNK = 1024 * 1024
+MAX_FORM_FIELD = 8 * 1024 * 1024  # a much too long memo should get our message, not the form parser's
 MAX_SPEAKERS = 20
 STEP_NAMES = {s.value for s in Step}
 COLAB_STEP_NAMES = {s.value for s in COLAB_STEPS}
@@ -84,6 +91,7 @@ class SessionPatch(_Body):
     locations: dict[str, str] | None = None
     allow_external: bool | None = None
     category_id: StrictInt | None = None  # null = 未分類
+    memo: str | None = None  # null or blank = no memo
 
 
 class ReprocessBody(_Body):
@@ -128,6 +136,54 @@ def _category_exists(repo, cid: int) -> bool:  # noqa: ANN001
     return 0 < cid <= MAX_DB_ID and repo.get_category(cid) is not None
 
 
+def _checked_memo(text: str | None) -> str | None:
+    """The memo as stored; 400 if it is too long."""
+    try:
+        return normalize_memo(text)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+
+
+def _form_memo(value: object) -> str | None:
+    """The ``memo`` field of the upload form (empty/absent = none)."""
+    if value is not None and not isinstance(value, str):
+        raise HTTPException(400, "メモは文章で送ってください。")
+    return _checked_memo(value)
+
+
+BAD_TRIMS = "トリミングの指定が正しくありません。画面を読み込み直してください。"
+
+
+def _form_trims(value: object, names: list[str]) -> dict[int, ingest_trim.Trim]:
+    """The ``trims`` field of the upload form (empty/absent = none) by index in ``names``; 400 if it is wrong.
+
+    Only what needs no audio is checked here: a range beyond the end of its file is found by the import.
+    """
+    if value is None or value == "":
+        return {}
+    try:
+        items = json.loads(value) if isinstance(value, str) else None
+    except (ValueError, RecursionError):
+        items = None
+    if not isinstance(items, list):
+        raise HTTPException(400, BAD_TRIMS)
+    trims: dict[int, ingest_trim.Trim] = {}
+    for item in items:
+        if not isinstance(item, dict) or set(item) != {"index", "start_ms", "end_ms"}:
+            raise HTTPException(400, BAD_TRIMS)
+        index = item["index"]
+        if any(type(v) is not int for v in item.values()) or not 0 <= index < len(names) or index in trims:
+            raise HTTPException(400, BAD_TRIMS)
+        trim = ingest_trim.Trim(item["start_ms"], item["end_ms"])
+        if trim.start_ms != 0 or trim.end_ms <= 0:  # from 0, even under 1 s may be the whole file: see the import
+            try:
+                ingest_trim.check_trim(trim, 0)
+            except ingest_trim.TrimError as e:
+                raise HTTPException(400, f"{names[index]}: {e}") from None
+        trims[index] = trim
+    return trims
+
+
 def _form_category(request: Request, value: object) -> int | None:
     """The ``category`` field of the upload form (empty/absent = 未分類); 400 for anything else unknown."""
     text = value.strip() if isinstance(value, str) else ""
@@ -164,6 +220,7 @@ def get_session(request: Request, sid: str) -> dict:
             "summary": summary_dict(latest, summary_text(repo, latest)) if latest else None,
             "summaries": [summary_meta(s) for s in repo.list_summaries(sid)],
             "jobs": [job_dict(j) for j in repo.list_jobs(sid)],
+            "memo_stale": memo_stale(session, latest),
         }
 
 
@@ -235,6 +292,8 @@ def patch_session(request: Request, sid: str, body: SessionPatch) -> dict:
             if any(v not in ("local", "colab") for v in locations.values()):
                 raise HTTPException(400, "処理場所は local か colab で指定してください。")
             fields["locations"] = locations
+        if "memo" in given:
+            fields["memo"] = _checked_memo(given["memo"])
         with repo.transaction():  # the category must not disappear between the check and the update
             if "category_id" in given:
                 cid = given["category_id"]
@@ -242,7 +301,7 @@ def patch_session(request: Request, sid: str, body: SessionPatch) -> dict:
                     raise HTTPException(400, "カテゴリが見つかりません。")
                 fields["category_id"] = cid
             updated = repo.update_session(sid, **fields) if fields else session
-        return {"session": session_dict(updated, cfg)}
+        return {"session": session_dict(updated, cfg), "memo_stale": memo_stale(updated, repo.latest_summary(sid))}
 
 
 def _rmtree(path: Path) -> bool:
@@ -495,6 +554,22 @@ def safe_filename(name: str | None) -> str:
     return base[:150]
 
 
+def picked_filename(name: str | None) -> str:
+    """The file name as the user knows it, for messages (:func:`safe_filename` is what it is saved as)."""
+    base = "".join(c for c in (name or "").replace("\\", "/").rpartition("/")[2] if c.isprintable())
+    return base[:255] or safe_filename(name)
+
+
+async def _save_upload(item: UploadFile, slot: Path) -> Path:
+    """Write one uploaded file into its own new directory ``slot``."""
+    await run_in_threadpool(slot.mkdir, 0o700, True)
+    dest = slot / safe_filename(item.filename)
+    with dest.open("wb") as out:
+        while chunk := await item.read(UPLOAD_CHUNK):
+            await run_in_threadpool(out.write, chunk)
+    return dest
+
+
 def _run_import(
     cfg: Config,
     paths,  # noqa: ANN001
@@ -504,6 +579,8 @@ def _run_import(
     locations: dict[str, str] | None = None,
     join: bool = False,
     category: int | None = None,
+    trims: dict[int, ingest_trim.Trim] | None = None,
+    memo: str | None = None,
 ) -> tuple[list[str], list[str], list[str], int]:
     """Import the saved uploads -> ``(session ids, errors, notices, joined)``.
 
@@ -531,6 +608,8 @@ def _run_import(
             locations=locations,
             join=join,
             notices=notices,
+            trims=trims,
+            memo=memo,
         )
         created = repo.get_session(ids[0]) if join and len(ids) == 1 else None
         joined = int(created.meta.get("joined") or 0) if created else 0
@@ -560,7 +639,7 @@ def _form_flag(value: object) -> bool:
 async def upload(request: Request) -> JSONResponse:
     cfg = cfg_of(request)
     paths = paths_of(request)
-    form = await request.form()
+    form = await request.form(max_part_size=MAX_FORM_FIELD)
     upload_dir = paths.run / "uploads" / uuid.uuid4().hex
     try:
         items = [f for f in form.getlist("files") if isinstance(f, UploadFile)]
@@ -577,22 +656,18 @@ async def upload(request: Request) -> JSONResponse:
             raise HTTPException(400, "処理場所の指定が正しくありません。") from None
         join = _form_flag(form.get("join"))
         category = _form_category(request, form.get("category"))
-        upload_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        memo = _form_memo(form.get("memo"))
+        trims = _form_trims(form.get("trims"), [picked_filename(item.filename) for item in items])
         saved: list[Path] = []
         shown: dict[str, str] = {}  # saved name -> name the user picked (for error messages)
         for i, item in enumerate(items):
-            name = safe_filename(item.filename)
-            slot = upload_dir / f"{i:03d}"  # one dir per file: keeps the user's file name (order, messages)
-            slot.mkdir(mode=0o700)
-            dest = slot / name
-            with dest.open("wb") as out:
-                while chunk := await item.read(UPLOAD_CHUNK):
-                    await run_in_threadpool(out.write, chunk)
+            # one dir per file: keeps the user's file name (order, messages)
+            dest = await _save_upload(item, upload_dir / f"{i:03d}")
             saved.append(dest)
-            shown[dest.name] = name
+            shown[dest.name] = picked_filename(item.filename)
         try:
             ids, errors, notices, joined = await run_in_threadpool(
-                _run_import, cfg, paths, saved, title, template, locations, join, category
+                _run_import, cfg, paths, saved, title, template, locations, join, category, trims, memo
             )
         except NotImplementedError:
             raise HTTPException(501, "取り込み機能はまだ実装されていません。") from None
@@ -621,6 +696,33 @@ async def upload(request: Request) -> JSONResponse:
     finally:
         await form.close()
         shutil.rmtree(upload_dir, ignore_errors=True)
+
+
+@router.post("/upload/preview", response_model=None)
+async def upload_preview(request: Request) -> dict | Response:
+    """Length and waveform of one file, for choosing what to import of it (design §23). Keeps nothing."""
+    try:
+        form = await request.form()
+    except ClientDisconnect:  # the trim editor was closed while the file was being sent
+        return Response(status_code=499)
+    upload_dir = paths_of(request).run / "uploads" / uuid.uuid4().hex
+    try:
+        items = [f for f in form.getlist("file") if isinstance(f, UploadFile)]
+        if len(items) != 1:
+            raise HTTPException(400, "ファイルを1つ選択してください。")
+        name = picked_filename(items[0].filename)
+        saved = await _save_upload(items[0], upload_dir)
+        try:
+            duration_ms, peaks = await run_in_threadpool(ingest_trim.waveform, saved)
+        except AudioProbeError as e:
+            log.info("no waveform: %s", e)
+            raise HTTPException(400, f"{name}: 音声として読み込めません。") from None
+        except (ValueError, OSError) as e:  # TrimError, or ffmpeg is not installed
+            raise HTTPException(400, f"{name}: 波形を作れません（{e}）") from None
+        return {"duration_ms": duration_ms, "peaks": [round(p, 4) for p in peaks]}
+    finally:
+        shutil.rmtree(upload_dir, ignore_errors=True)  # first and without awaiting: also when cancelled
+        await form.close()
 
 
 # --------------------------------------------------------------------------- recorder

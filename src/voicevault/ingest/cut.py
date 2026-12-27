@@ -44,6 +44,23 @@ def _check_range(ms: int, session: Session, spec: str) -> int:
     return ms
 
 
+def parse_elapsed(spec: str) -> int | None:
+    """Milliseconds of an elapsed time (``MM:SS``, ``HH:MM:SS``, ``H:MM:SS.mmm`` or plain seconds).
+
+    None if ``spec`` is not written as an elapsed time; ``ValueError`` (Japanese message) if it is one with
+    impossible minutes or seconds.
+    """
+    text = spec.strip()
+    if m := _ELAPSED_RE.match(text):
+        h, mi, sec = int(m["h"] or 0), int(m["m"]), float(m["s"])
+        if m["h"] is not None and mi > 59 or sec >= 60:
+            raise ValueError(f"時間の形式が正しくありません: {spec}")
+        return round(((h * 60 + mi) * 60 + sec) * 1000)
+    if _SECONDS_RE.match(text):
+        return round(float(text) * 1000)
+    return None
+
+
 def parse_time_spec(spec: str, session: Session) -> int:
     """Convert a time specification to milliseconds from the session start.
 
@@ -73,13 +90,9 @@ def parse_time_spec(spec: str, session: Session) -> int:
         except ValueError as e:
             raise ValueError(f"日時の形式が正しくありません: {spec}") from e
         return _check_range(round((dt - start).total_seconds() * 1000), session, spec)
-    if m := _ELAPSED_RE.match(text):
-        h, mi, sec = int(m["h"] or 0), int(m["m"]), float(m["s"])
-        if m["h"] is not None and mi > 59 or sec >= 60:
-            raise ValueError(f"時間の形式が正しくありません: {spec}")
-        return _check_range(round(((h * 60 + mi) * 60 + sec) * 1000), session, spec)
-    if _SECONDS_RE.match(text):
-        return _check_range(round(float(text) * 1000), session, spec)
+    elapsed = parse_elapsed(spec)
+    if elapsed is not None:
+        return _check_range(elapsed, session, spec)
     raise ValueError(f"時間の形式が正しくありません: {spec}（例: 12:30、1:02:03、@14:05、2026-11-27T14:05:00）")
 
 
@@ -187,7 +200,8 @@ def cut_session(
 
     The range may span several source files; gaps between them become silence. The audio is written
     as one 24-bit FLAC at the parent's sample rate (and channel count) into the new session's
-    ``source/``. Enqueues the new session if ``input.import.auto_process`` (never spawns the runner).
+    ``source/``. The parent's memo is inherited. Enqueues the new session if
+    ``input.import.auto_process`` (never spawns the runner).
     Raises ``LookupError`` (no such session) or ``ValueError`` (bad range / no audio).
     """
     parent = repo.get_session(session_id)
@@ -251,6 +265,8 @@ def cut_session(
             repo.update_session(
                 sid, duration_ms=duration_ms, ended_at=to_iso(started + timedelta(milliseconds=duration_ms))
             )
+            if parent.memo:
+                repo.update_session(sid, memo=parent.memo)
             if cfg.input.import_.auto_process:
                 from voicevault.jobs.queue import enqueue_session
 

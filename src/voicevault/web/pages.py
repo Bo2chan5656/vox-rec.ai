@@ -14,6 +14,7 @@ from voicevault.models import Session, Step
 from voicevault.paths import Paths
 from voicevault.qa import service as qa_service
 from voicevault.summarize import templates as summarize_templates
+from voicevault.summarize.memo import MAX_MEMO_CHARS
 from voicevault.summarize.names import summary_text
 from voicevault.web.deps import cfg_of, log, open_db, paths_of, require_session
 from voicevault.web.library import library_context, parse_query
@@ -26,6 +27,7 @@ from voicevault.web.render import (
     job_dict,
     jobs_active,
     jobs_stoppable,
+    memo_stale,
     merged_speakers_list,
     queue_item_dict,
     render_markdown,
@@ -36,6 +38,7 @@ from voicevault.web.render import (
     speakers_list,
     strip_summary_timestamps,
     summary_meta,
+    trim_label,
 )
 
 router = APIRouter()
@@ -124,6 +127,8 @@ def index(request: Request):
         "location_options": import_location_options(cfg),
         "default_location": default_location_choice(cfg),
         "colab_enabled": cfg.colab.enabled,
+        "memo_max_store": MAX_MEMO_CHARS,
+        "memo_max_summary": cfg.summary.memo_max_chars,
     }
     return request.app.state.templates.TemplateResponse(request, "index.html", context)
 
@@ -197,5 +202,9 @@ def session_page(request: Request, sid: str, v: int | None = None):
         "qa_messages": qa_messages,
         "qa_default_location": qa_service.default_location(cfg, session),
         "qa_colab_idle_minutes": _whole(cfg.qa.colab_idle_minutes),
+        "memo_stale": memo_stale(session, summaries[-1] if summaries else None),
+        "memo_max_store": MAX_MEMO_CHARS,
+        "memo_max_summary": cfg.summary.memo_max_chars,
+        "trim_label": trim_label(session.meta),
     }
     return request.app.state.templates.TemplateResponse(request, "session.html", context)

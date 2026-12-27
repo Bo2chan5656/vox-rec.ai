@@ -38,7 +38,7 @@ def register(app: typer.Typer) -> None:
             typer.Option("--location", "-l", help="処理場所（local＝Mac、colab＝Colab）。省略すると要約と同じ場所。"),
         ] = None,
     ) -> None:
-        """録音について AI に質問します（その録音の要約と文字起こしをもとに答えます）。"""
+        """録音について AI に質問します（その録音の要約と文字起こし、メモをもとに答えます）。"""
         from voicevault.jobs.control import live_runner
         from voicevault.qa import service as qa_service
 
@@ -56,7 +56,7 @@ def register(app: typer.Typer) -> None:
             typer.echo(f"質問を登録しました（{where} で回答します）。回答を待っています…", err=True)
             if m.location == "colab":
                 typer.echo(
-                    "要約と文字起こしのテキストを Google Colab の VM に送ります。"
+                    "要約と文字起こし、録音のメモのテキストを Google Colab の VM に送ります。"
                     "最初の質問は VM の準備に数分かかります。",
                     err=True,
                 )

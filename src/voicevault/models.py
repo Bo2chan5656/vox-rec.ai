@@ -114,6 +114,7 @@ class Session:
     created_at: str = ""
     updated_at: str = ""
     category_id: int | None = None  # None = 未分類 (design §19)
+    memo: str | None = None  # the user's own text, given to the LLM as context; None = no memo (design §22)
 
 
 @dataclass
@@ -200,6 +201,8 @@ class Summary:
     created_at: str
     speaker_names: dict[str, str] | None = None
     """label -> name used in the transcript sent to the LLM; None for summaries made before §18."""
+    memo_hash: str | None = None
+    """Hash of the memo it was made with; None = without a memo (also summaries made before §22)."""
 
 
 @dataclass

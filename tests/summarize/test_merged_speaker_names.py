@@ -70,7 +70,7 @@ def test_summary_made_while_merged(repo, cfg, summarized, monkeypatch):
     repo.merge_speakers(sid, A, B)
     transcripts = []
 
-    def fake_generate(client, cfg, tpl, transcript, values, *, progress=None):
+    def fake_generate(client, cfg, tpl, transcript, values, *, progress=None, memo=None):
         transcripts.append(transcript)
         return "- 決定（[00:00:00] 田中）", type("R", (), {"chunks": 1, "calls": 1})()
 
